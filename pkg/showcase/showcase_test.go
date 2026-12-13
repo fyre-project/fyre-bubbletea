@@ -320,7 +320,7 @@ func TestResponsiveWideVsNarrowAndSourceInspector(t *testing.T) {
 
 	// Wide (120x36): sidebar visible, @media (min-cols: 90) active.
 	wide := model.RenderHeadless(120, 36, true)
-	if !strings.Contains(wide, "FYRE BUBBLETEA") || !strings.Contains(wide, "03 VSS 1.0 Core") {
+	if !strings.Contains(wide, "◆▲▴ fyre bubbletea") || !strings.Contains(wide, "03 VSS 1.0 Core") {
 		t.Fatalf("wide layout missing sidebar:\n%s", wide)
 	}
 	for i, line := range strings.Split(wide, "\n") {
@@ -335,7 +335,7 @@ func TestResponsiveWideVsNarrowAndSourceInspector(t *testing.T) {
 	_ = ctrl.Engine.Reload(ctrl.Session.ID)
 
 	narrow := model.RenderHeadless(64, 22, true)
-	if strings.Contains(narrow, "FYRE BUBBLETEA") {
+	if strings.Contains(narrow, "fyre bubbletea") {
 		t.Fatalf("narrow 64x22 layout should collapse sidebar, but found sidebar header:\n%s", narrow)
 	}
 	if !strings.Contains(narrow, "[03/14] VSS 1.0 Core") {

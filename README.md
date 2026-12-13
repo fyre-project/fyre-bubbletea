@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-light.svg" />
+    <img alt="fyre" src="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-dark.svg" height="64" />
+  </picture>
+</p>
+
 # Fyre Bubble Tea
 
 A native **Charm Bubble Tea v2** (`charm.land/bubbletea/v2`), **Lip Gloss v2**, and **Bubbles v2** runtime for **VML (`text/bubbletea+vml`)** and **View Style Sheets (`text/bubbletea+vss` & `text/vss`)** in Go.

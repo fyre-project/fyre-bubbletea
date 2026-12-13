@@ -684,6 +684,7 @@ type uiShellPalette struct {
 	mono    bool
 	unicode bool
 	fg      string
+	brandFg string
 	muted   string
 	accent  string
 	info    string
@@ -700,14 +701,14 @@ func shellPalette(isLight, mono, unicode bool) uiShellPalette {
 	if isLight {
 		return uiShellPalette{
 			mono: mono, unicode: unicode,
-			fg: "#0F172A", muted: "#475569", accent: "#4F46E5",
+			fg: "#0F172A", brandFg: "#0F1117", muted: "#475569", accent: "#4F46E5",
 			info: "#0284C7", success: "#059669", warning: "#D97706", danger: "#E11D48",
 			border: "#94A3B8", focus: "#4F46E5", bg: "#FFFFFF", selBg: "#E0E7FF",
 		}
 	}
 	return uiShellPalette{
 		mono: mono, unicode: unicode,
-		fg: "#F3F4F6", muted: "#9CA3AF", accent: "#7C6EF6",
+		fg: "#F3F4F6", brandFg: "#F8FAFC", muted: "#9CA3AF", accent: "#7C6EF6",
 		info: "#38BDF8", success: "#34D399", warning: "#FBBF24", danger: "#FB7185",
 		border: "#434C6B", focus: "#38BDF8", bg: "#181A24", selBg: "#2E3556",
 	}
@@ -739,11 +740,17 @@ func (m *AppModel) renderSidebar(width, height int, pal uiShellPalette) string {
 	if innerW < 14 {
 		innerW = 14
 	}
-	brandMark := "◆ "
-	if !pal.unicode {
-		brandMark = "* "
+	var title string
+	if pal.unicode && !pal.mono {
+		title = pal.fgStyle("#D9264E").Render("◆") +
+			pal.fgStyle("#FF5A1F").Render("▲") +
+			pal.fgStyle("#FFB703").Render("▴") +
+			pal.fgStyle(pal.brandFg).Bold(true).Render(" fyre") +
+			pal.fgStyle(pal.muted).Render(" bubbletea")
+	} else {
+		title = pal.fgStyle(pal.brandFg).Bold(true).Render("* fyre") +
+			pal.fgStyle(pal.muted).Render(" bubbletea")
 	}
-	title := pal.fgStyle(pal.accent).Bold(true).Render(brandMark + "FYRE BUBBLETEA")
 	sub := pal.fgStyle(pal.muted).Faint(true).Render("text/bubbletea+vml")
 	sepCh := "─"
 	if !pal.unicode {
