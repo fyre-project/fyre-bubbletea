@@ -100,8 +100,16 @@ session := engine.OpenTab("https://app.fyre.local/hello")
 output := fyrebubbletea.RenderSession(session, 100, 30, 0)
 ```
 
-## Keybindings
+## Keybindings & Mouse Controls
 
+### Mouse (Bubble Tea v2 `MouseModeCellMotion`)
+- **Left Click (Sidebar)** — Focus sidebar and jump directly to any catalog route
+- **Left Click (Narrow Top Bar `◀` / `▶`)** — Step to previous / next showcase route
+- **Left Click (Canvas)** — Focus canvas and click any `Button`, `TextInput` (click to focus & type), `Checkbox`, `Toggle`, `RadioItem`, `Slider`/`Stepper` (left half decrements / right half increments), `Tab`, `Link`, `ListItem`, `Table` row, Modal/Lifecycle action, or Dialog `OK`/`Cancel` button
+- **Left Click (Header `[i]` / Source Inspector)** — Open Source Inspector, switch tabs (`1: VML`, `2: bubbletea.vss`, `3: tokens.vss`), or click outside / close hint to dismiss
+- **Scroll Wheel** — Scroll the canvas viewport (or Source Inspector lines), or step routes when hovering the sidebar
+
+### Keyboard
 - `↑`/`↓` or `j`/`k` — Navigate routes (sidebar) or scroll/select list & table rows (canvas)
 - `Tab` / `Shift+Tab` — Switch focus to canvas and cycle interactive controls
 - `Enter` / `Space` — Activate focused button, toggle, radio, tab, or link

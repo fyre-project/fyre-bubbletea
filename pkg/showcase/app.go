@@ -28,6 +28,19 @@ func tickCmd() tea.Cmd {
 	})
 }
 
+type uiRect struct {
+	X, Y, W, H int
+}
+
+func (r uiRect) contains(x, y int) bool {
+	return r.W > 0 && r.H > 0 && x >= r.X && x < r.X+r.W && y >= r.Y && y < r.Y+r.H
+}
+
+type routeRowRect struct {
+	rect     uiRect
+	routeIdx int
+}
+
 // AppModel is the interactive Bubble Tea v2 shell for the 14-screen Fyre showcase.
 type AppModel struct {
 	Controller    *ShowcaseController
@@ -41,6 +54,21 @@ type AppModel struct {
 	inspectorTab  int // 0=VML, 1=bubbletea.vss, 2=tokens.vss
 	inspectorOff  int
 	lastRender    fyrebubbletea.RenderResult
+
+	// Exact cell-space layout geometry populated on every render for mouse hit testing.
+	sidebarRect         uiRect
+	routeRowRects       []routeRowRect
+	compactPrevRect     uiRect
+	compactNextRect     uiRect
+	headerInspectorRect uiRect
+	canvasRect          uiRect
+	canvasOriginX       int
+	canvasOriginY       int
+	hasScrollIndicator  bool
+	inspectorRect       uiRect
+	inspectorTabRects   []uiRect
+	inspectorCloseRect  uiRect
+	footerRect          uiRect
 }
 
 // Compile-time interface verification for Bubble Tea v2 tea.Model.
@@ -74,7 +102,7 @@ func (m *AppModel) Init() tea.Cmd {
 	return tickCmd()
 }
 
-// Update handles Bubble Tea v2 terminal resize, ticks, and keyboard input.
+// Update handles Bubble Tea v2 terminal resize, ticks, keyboard, and mouse input.
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -93,6 +121,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		return m.handleKeyPress(msg)
+
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg)
+
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg)
 	}
 	return m, nil
 }
@@ -305,6 +339,158 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if m.Controller == nil {
+		return m, nil
+	}
+	mouse := msg.Mouse()
+	if mouse.Button != tea.MouseLeft {
+		return m, nil
+	}
+	mx, my := mouse.X, mouse.Y
+
+	// Ensure layout geometry is populated if a click arrives before the first View().
+	if m.canvasRect.W == 0 && m.sidebarRect.W == 0 {
+		_ = m.RenderViewString(m.width, m.height)
+	}
+
+	// 1. Source Inspector overlay captures all clicks while open.
+	if m.inspectorOpen {
+		for i, tr := range m.inspectorTabRects {
+			if tr.contains(mx, my) {
+				m.inspectorTab = i
+				m.inspectorOff = 0
+				return m, nil
+			}
+		}
+		if m.inspectorCloseRect.contains(mx, my) || !m.inspectorRect.contains(mx, my) {
+			m.inspectorOpen = false
+			m.inspectorOff = 0
+		}
+		return m, nil
+	}
+
+	sess := m.Controller.Session
+	eng := m.Controller.Engine
+
+	// 2. Active Native Dialog captures clicks (forward canvas-relative coords to HitTest).
+	if sess != nil && sess.ActiveDialog() != nil {
+		cx := mx - m.canvasOriginX
+		cy := my - m.canvasOriginY
+		if hit, ok := m.lastRender.HitTest(cx, cy); ok {
+			_ = eng.ClickHit(sess.ID, hit, cx-hit.X)
+		}
+		return m, nil
+	}
+
+	// 3. Header Source Inspector shortcut button (wide mode).
+	if m.headerInspectorRect.contains(mx, my) {
+		m.inspectorOpen = true
+		m.inspectorOff = 0
+		return m, nil
+	}
+
+	// 4. Wide-mode Sidebar click: switch to clicked route row or focus sidebar.
+	if m.sidebarRect.contains(mx, my) {
+		m.pane = paneSidebar
+		for _, rr := range m.routeRowRects {
+			if rr.rect.contains(mx, my) {
+				if rr.routeIdx != m.selectedIdx || (sess != nil && sess.CurrentURL() != m.routes[rr.routeIdx].Path) {
+					m.selectRoute(rr.routeIdx)
+				}
+				return m, nil
+			}
+		}
+		return m, nil
+	}
+
+	// 5. Narrow-mode Compact Top Bar arrows (◀ / ▶).
+	if m.compactPrevRect.contains(mx, my) {
+		m.selectRoute(m.selectedIdx - 1)
+		return m, nil
+	}
+	if m.compactNextRect.contains(mx, my) {
+		m.selectRoute(m.selectedIdx + 1)
+		return m, nil
+	}
+
+	// 6. Main Canvas click: focus canvas pane and hit-test controls.
+	if m.canvasRect.contains(mx, my) {
+		m.pane = paneCanvas
+		if sess != nil {
+			cx := mx - m.canvasOriginX
+			cy := my - m.canvasOriginY
+			if m.hasScrollIndicator && cy == m.canvasRect.H-1 {
+				sess.ScrollBy(+3)
+				return m, nil
+			}
+			if hit, ok := m.lastRender.HitTest(cx, cy); ok {
+				_ = eng.ClickHit(sess.ID, hit, cx-hit.X)
+				return m, nil
+			}
+			// Clicking empty canvas space ensures a focusable control is focused if none yet.
+			if sess.FocusedNodeID() == 0 {
+				eng.FocusNext(sess.ID)
+			}
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if m.Controller == nil {
+		return m, nil
+	}
+	mouse := msg.Mouse()
+	mx, my := mouse.X, mouse.Y
+
+	var dir int
+	switch mouse.Button {
+	case tea.MouseWheelUp:
+		dir = -1
+	case tea.MouseWheelDown:
+		dir = +1
+	default:
+		return m, nil
+	}
+
+	if m.canvasRect.W == 0 && m.sidebarRect.W == 0 {
+		_ = m.RenderViewString(m.width, m.height)
+	}
+
+	// 1. Over Source Inspector (when open): scroll inspector lines up/down by 3.
+	if m.inspectorOpen {
+		if m.inspectorRect.contains(mx, my) {
+			m.inspectorOff += dir * 3
+			if m.inspectorOff < 0 {
+				m.inspectorOff = 0
+			}
+		}
+		return m, nil
+	}
+
+	sess := m.Controller.Session
+	if sess != nil && sess.ActiveDialog() != nil {
+		return m, nil
+	}
+
+	// 2. Over Sidebar: step previous/next route.
+	if m.sidebarRect.contains(mx, my) {
+		m.selectRoute(m.selectedIdx + dir)
+		return m, nil
+	}
+
+	// 3. Over Canvas: scroll viewport by 3 lines.
+	if m.canvasRect.contains(mx, my) && sess != nil {
+		sess.ScrollBy(dir * 3)
+		return m, nil
+	}
+
+	return m, nil
+}
+
 func (m *AppModel) selectRoute(idx int) {
 	if len(m.routes) == 0 {
 		return
@@ -324,6 +510,7 @@ func (m *AppModel) View() tea.View {
 	content := m.RenderViewString(m.width, m.height)
 	v := tea.NewView(content)
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.routes) {
 		v.WindowTitle = "Fyre Bubble Tea — " + m.routes[m.selectedIdx].Title
 	}
@@ -360,6 +547,21 @@ func (m *AppModel) RenderViewString(width, height int) string {
 	sess := m.Controller.Session
 	route := m.activeRoute()
 
+	// Reset frame layout geometry before computing exact positions for this frame.
+	m.sidebarRect = uiRect{}
+	m.routeRowRects = nil
+	m.compactPrevRect = uiRect{}
+	m.compactNextRect = uiRect{}
+	m.headerInspectorRect = uiRect{}
+	m.canvasRect = uiRect{}
+	m.canvasOriginX = 0
+	m.canvasOriginY = 0
+	m.hasScrollIndicator = false
+	m.inspectorRect = uiRect{}
+	m.inspectorTabRects = nil
+	m.inspectorCloseRect = uiRect{}
+	m.footerRect = uiRect{}
+
 	// Compact responsive mode when terminal width < 90 cols (including < 85).
 	useSidebar := width >= 90
 
@@ -378,7 +580,10 @@ func (m *AppModel) RenderViewString(width, height int) string {
 			bodyH = 8
 		}
 
-		header := m.renderHeader(mainW, route, profile, pal)
+		sidebar := m.renderSidebar(sidebarW, bodyH, pal)
+		rightColX := m.sidebarRect.W + 1
+
+		header := m.renderHeader(mainW, rightColX, route, profile, pal)
 		headerH := lipgloss.Height(header)
 		canvasH := bodyH - headerH - 1
 		if canvasH < 4 {
@@ -390,9 +595,13 @@ func (m *AppModel) RenderViewString(width, height int) string {
 			canvasInnerW = 20
 		}
 		m.lastRender = fyrebubbletea.RenderSession(m.Controller.Engine, sess, canvasInnerW, canvasH, m.tick)
-		canvas := m.renderCanvasPane(m.lastRender.Content, mainW, canvasH, pal)
+		canvas := m.renderCanvasPane(m.lastRender, mainW, canvasH, pal)
+		cw, ch := lipgloss.Size(canvas)
+		m.canvasRect = uiRect{X: rightColX, Y: headerH, W: cw, H: ch}
+		m.canvasOriginX = rightColX + 1
+		m.canvasOriginY = headerH
+
 		rightCol := lipgloss.JoinVertical(lipgloss.Left, header, canvas)
-		sidebar := m.renderSidebar(sidebarW, bodyH, pal)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, sidebar, " ", rightCol)
 	} else {
 		topBar := m.renderCompactTopBar(width, route, profile, pal)
@@ -406,14 +615,20 @@ func (m *AppModel) RenderViewString(width, height int) string {
 			canvasInnerW = 20
 		}
 		m.lastRender = fyrebubbletea.RenderSession(m.Controller.Engine, sess, canvasInnerW, canvasH, m.tick)
-		canvas := m.renderCanvasPane(m.lastRender.Content, width, canvasH, pal)
+		canvas := m.renderCanvasPane(m.lastRender, width, canvasH, pal)
+		cw, ch := lipgloss.Size(canvas)
+		m.canvasRect = uiRect{X: 0, Y: topH, W: cw, H: ch}
+		m.canvasOriginX = 1
+		m.canvasOriginY = topH
+
 		body = lipgloss.JoinVertical(lipgloss.Left, topBar, canvas)
 	}
 
+	m.footerRect = uiRect{X: 0, Y: lipgloss.Height(body), W: lipgloss.Width(footer), H: footerH}
 	frame := lipgloss.JoinVertical(lipgloss.Left, body, footer)
 
 	if m.inspectorOpen {
-		insp := m.renderSourceInspector(width, height, pal)
+		insp, localTabs, localClose := m.renderSourceInspector(width, height, pal)
 		ow, oh := lipgloss.Size(insp)
 		x := (width - ow) / 2
 		if x < 0 {
@@ -422,6 +637,14 @@ func (m *AppModel) RenderViewString(width, height int) string {
 		y := (height - oh) / 2
 		if y < 0 {
 			y = 0
+		}
+		m.inspectorRect = uiRect{X: x, Y: y, W: ow, H: oh}
+		m.inspectorTabRects = make([]uiRect, len(localTabs))
+		for i, tr := range localTabs {
+			m.inspectorTabRects[i] = uiRect{X: x + tr.X, Y: y + tr.Y, W: tr.W, H: tr.H}
+		}
+		if localClose.W > 0 {
+			m.inspectorCloseRect = uiRect{X: x + localClose.X, Y: y + localClose.Y, W: localClose.W, H: localClose.H}
 		}
 		comp := lipgloss.NewCompositor(
 			lipgloss.NewLayer(frame).X(0).Y(0).Z(0),
@@ -543,6 +766,8 @@ func (m *AppModel) renderSidebar(width, height int, pal uiShellPalette) string {
 
 	items := make([]string, 0, endIdx-startIdx+3)
 	items = append(items, title, sub, sep)
+	rowY := 1 + lipgloss.Height(title) + lipgloss.Height(sub) + lipgloss.Height(sep)
+	rowRects := make([]routeRowRect, 0, endIdx-startIdx)
 	for i := startIdx; i < endIdx; i++ {
 		r := m.routes[i]
 		marker := "  "
@@ -568,7 +793,14 @@ func (m *AppModel) renderSidebar(width, height int, pal uiShellPalette) string {
 		} else {
 			st = pal.fgStyle(pal.muted).Width(innerW)
 		}
-		items = append(items, st.Render(line))
+		renderedItem := st.Render(line)
+		ih := lipgloss.Height(renderedItem)
+		rowRects = append(rowRects, routeRowRect{
+			rect:     uiRect{X: 1, Y: rowY, W: max(1, width-2), H: ih},
+			routeIdx: i,
+		})
+		rowY += ih
+		items = append(items, renderedItem)
 	}
 
 	borderCol := pal.border
@@ -583,10 +815,14 @@ func (m *AppModel) renderSidebar(width, height int, pal uiShellPalette) string {
 	if !pal.mono {
 		box = box.BorderForeground(lipgloss.Color(borderCol))
 	}
-	return box.Render(lipgloss.JoinVertical(lipgloss.Left, items...))
+	rendered := box.Render(lipgloss.JoinVertical(lipgloss.Left, items...))
+	sbW, sbH := lipgloss.Size(rendered)
+	m.sidebarRect = uiRect{X: 0, Y: 0, W: sbW, H: sbH}
+	m.routeRowRects = rowRects
+	return rendered
 }
 
-func (m *AppModel) renderHeader(width int, route ShowcaseRoute, p fyrebridge.ClientProfile, pal uiShellPalette) string {
+func (m *AppModel) renderHeader(width, originX int, route ShowcaseRoute, p fyrebridge.ClientProfile, pal uiShellPalette) string {
 	sess := m.Controller.Session
 	nodes := 0
 	diffMs := 0.0
@@ -609,24 +845,43 @@ func (m *AppModel) renderHeader(width int, route ShowcaseRoute, p fyrebridge.Cli
 		"Nodes:%d · Diff:%.2fms · %s/%s · ",
 		nodes, diffMs, p.ColorScheme, p.ColorDepth,
 	)
-	right := pal.fgStyle(pal.muted).Render(stats) + pal.fgStyle(diagHex).Bold(true).Render(fmt.Sprintf("Diags:%d", diags))
+	inspBtn := pal.fgStyle(pal.accent).Bold(true).Render(" [i]")
+	right := pal.fgStyle(pal.muted).Render(stats) + pal.fgStyle(diagHex).Bold(true).Render(fmt.Sprintf("Diags:%d", diags)) + inspBtn
 
 	innerW := width - 4
 	lw := lipgloss.Width(left)
 	rw := lipgloss.Width(right)
+	inspW := lipgloss.Width(inspBtn)
 	var line string
 	if lw+rw+2 <= innerW {
-		line = left + strings.Repeat(" ", innerW-lw-rw) + right
+		gap := innerW - lw - rw
+		line = left + strings.Repeat(" ", gap) + right
+		m.headerInspectorRect = uiRect{
+			X: originX + 2 + lw + gap + (rw - inspW),
+			Y: 1,
+			W: inspW,
+			H: 1,
+		}
 	} else {
 		line = lipgloss.JoinVertical(lipgloss.Left, left, right)
+		m.headerInspectorRect = uiRect{
+			X: originX + 2 + max(0, rw-inspW),
+			Y: 1 + lipgloss.Height(left),
+			W: inspW,
+			H: 1,
+		}
 	}
 
+	borderCol := pal.border
+	if m.pane == paneCanvas {
+		borderCol = pal.focus
+	}
 	box := lipgloss.NewStyle().
 		Border(pal.borderStyle()).
 		Padding(0, 1).
 		Width(width)
 	if !pal.mono {
-		box = box.BorderForeground(lipgloss.Color(pal.border))
+		box = box.BorderForeground(lipgloss.Color(borderCol))
 	}
 	return box.Render(line)
 }
@@ -642,7 +897,8 @@ func (m *AppModel) renderCompactTopBar(width int, route ShowcaseRoute, p fyrebri
 	if !pal.unicode {
 		prevArr, nextArr = "<", ">"
 	}
-	left := pal.fgStyle(pal.accent).Bold(true).Render(fmt.Sprintf("%s [%02d/%02d] %s %s", prevArr, m.selectedIdx+1, len(m.routes), route.ShortTitle, nextArr))
+	midText := fmt.Sprintf(" [%02d/%02d] %s ", m.selectedIdx+1, len(m.routes), route.ShortTitle)
+	left := pal.fgStyle(pal.accent).Bold(true).Render(prevArr + midText + nextArr)
 	right := pal.fgStyle(pal.muted).Render(fmt.Sprintf("%s · N:%d D:%d · %s", route.Path, nodes, diags, p.ColorScheme))
 	innerW := width - 4
 	lw, rw := lipgloss.Width(left), lipgloss.Width(right)
@@ -652,6 +908,13 @@ func (m *AppModel) renderCompactTopBar(width int, route ShowcaseRoute, p fyrebri
 	} else {
 		content = lipgloss.JoinVertical(lipgloss.Left, left, right)
 	}
+
+	prevW := lipgloss.Width(prevArr)
+	midW := lipgloss.Width(midText)
+	nextW := lipgloss.Width(nextArr)
+	m.compactPrevRect = uiRect{X: 1, Y: 1, W: prevW + 2, H: 1}
+	nextX := 2 + prevW + midW
+	m.compactNextRect = uiRect{X: nextX - 1, Y: 1, W: nextW + 2, H: 1}
 
 	box := lipgloss.NewStyle().
 		Border(pal.borderStyle()).
@@ -663,32 +926,25 @@ func (m *AppModel) renderCompactTopBar(width int, route ShowcaseRoute, p fyrebri
 	return box.Render(content)
 }
 
-func (m *AppModel) renderCanvasPane(content string, width, height int, pal uiShellPalette) string {
-	sess := m.Controller.Session
-	offset := 0
-	if sess != nil {
-		offset = sess.ScrollOffset()
+func (m *AppModel) renderCanvasPane(res fyrebubbletea.RenderResult, width, height int, pal uiShellPalette) string {
+	lines := strings.Split(res.Content, "\n")
+	if len(lines) > height {
+		lines = lines[:height]
 	}
-
-	lines := strings.Split(content, "\n")
-	if offset >= len(lines) {
-		offset = max(0, len(lines)-1)
-	}
-	end := offset + height
-	if end > len(lines) {
-		end = len(lines)
-	}
-	visible := lines[offset:end]
-	if end < len(lines) && len(visible) > 0 {
-		ind := pal.fgStyle(pal.muted).Faint(true).Render(fmt.Sprintf("↓ %d more lines (PgDn / ↓ to scroll)", len(lines)-end))
-		visible[len(visible)-1] = ind
+	m.hasScrollIndicator = false
+	hasOverlay := res.HasDialog || res.HasModal || res.ActiveLifecycleTier != 0
+	remaining := res.TotalLines - (res.ScrollOffset + height)
+	if !hasOverlay && remaining > 0 && len(lines) >= height && height > 0 {
+		ind := pal.fgStyle(pal.muted).Faint(true).Render(fmt.Sprintf("↓ %d more lines (wheel / PgDn / ↓ to scroll)", remaining))
+		lines[height-1] = ind
+		m.hasScrollIndicator = true
 	}
 
 	paneStyle := lipgloss.NewStyle().
 		Padding(0, 1).
 		Width(width).
 		Height(height)
-	return paneStyle.Render(strings.Join(visible, "\n"))
+	return paneStyle.Render(strings.Join(lines, "\n"))
 }
 
 func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string {
@@ -698,9 +954,9 @@ func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string
 	}
 	var hints string
 	if wide {
-		hints = fmt.Sprintf("[%s]  ↑/↓ or j/k nav · Tab focus · Enter activate · i Source Inspector · r Reload · [/] route · q Quit", paneBadge)
+		hints = fmt.Sprintf("[%s]  Click/↑↓ nav · Tab focus · Enter · i src · r reload · [/] route · q quit", paneBadge)
 	} else {
-		hints = fmt.Sprintf("[%s] [/] route · Tab focus · Enter · i src · q quit", paneBadge)
+		hints = fmt.Sprintf("[%s] Click · [/] route · Tab · Enter · i src · q quit", paneBadge)
 	}
 	st := pal.fgStyle(pal.muted).Width(width).Padding(0, 1)
 	if !pal.mono {
@@ -711,7 +967,7 @@ func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string
 	return st.Render(hints)
 }
 
-func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) string {
+func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) (string, []uiRect, uiRect) {
 	boxW := width - 8
 	if boxW > 104 {
 		boxW = 104
@@ -737,12 +993,36 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 				st = st.Bold(true).Foreground(lipgloss.Color("#0B1120")).Background(lipgloss.Color(pal.focus))
 			}
 		} else {
-			st = pal.fgStyle(pal.muted)
+			st = pal.fgStyle(pal.muted).Padding(0, 1)
 		}
 		tabs = append(tabs, st.Render(name))
 	}
 	tabBar := lipgloss.JoinHorizontal(lipgloss.Top, tabs...)
-	closeHint := pal.fgStyle(pal.muted).Faint(true).Render("  (1/2/3 tabs · ↑/↓ scroll · i/Esc close)")
+	titlePart := pal.fgStyle(pal.accent).Bold(true).Render("Source Inspector")
+	closeText := "  (Click/1-3 tabs · wheel/↑↓ scroll · i/Esc close)"
+	if lipgloss.Width(titlePart)+len(closeText) > innerW {
+		closeText = "  [Esc/Click close]"
+	}
+	closeHint := pal.fgStyle(pal.muted).Faint(true).Render(closeText)
+	titleLine := titlePart + closeHint
+
+	// Box frame offset: Border(double)=1 left / 1 top, Padding(1, 2)=2 left / 1 top -> inner origin at (3, 2).
+	const innerOriginX = 3
+	const innerOriginY = 2
+	localClose := uiRect{
+		X: innerOriginX + lipgloss.Width(titlePart),
+		Y: innerOriginY,
+		W: lipgloss.Width(closeHint),
+		H: lipgloss.Height(closeHint),
+	}
+	tabY := innerOriginY + lipgloss.Height(titleLine)
+	localTabs := make([]uiRect, 0, len(tabs))
+	tx := innerOriginX
+	for _, ts := range tabs {
+		tw, th := lipgloss.Size(ts)
+		localTabs = append(localTabs, uiRect{X: tx, Y: tabY, W: tw, H: th})
+		tx += tw
+	}
 
 	var src string
 	switch m.inspectorTab {
@@ -775,7 +1055,7 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	}
 
 	body := lipgloss.JoinVertical(lipgloss.Left,
-		pal.fgStyle(pal.accent).Bold(true).Render("Source Inspector")+closeHint,
+		titleLine,
 		tabBar,
 		"",
 		strings.Join(numbered, "\n"),
@@ -789,5 +1069,5 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	if !pal.mono {
 		box = box.BorderForeground(lipgloss.Color(pal.focus)).Background(lipgloss.Color(pal.bg))
 	}
-	return box.Render(body)
+	return box.Render(body), localTabs, localClose
 }

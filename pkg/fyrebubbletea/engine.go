@@ -160,6 +160,13 @@ func (s *TabSession) FocusedNodeID() fyrebridge.NodeID {
 	return s.Store.FocusedNodeID()
 }
 
+// SetFocusedNodeID updates the tab's locally tracked focused NodeID.
+func (s *TabSession) SetFocusedNodeID(nodeID fyrebridge.NodeID) {
+	s.mu.Lock()
+	s.focusedNodeID = nodeID
+	s.mu.Unlock()
+}
+
 // FocusableIDs returns a copy of the focusable NodeIDs collected during the latest render.
 func (s *TabSession) FocusableIDs() []fyrebridge.NodeID {
 	s.mu.RLock()
@@ -570,13 +577,115 @@ func (e *Engine) SetFocus(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	s.focusedNodeID = nodeID
+	s.SetFocusedNodeID(nodeID)
+	s.mu.RLock()
 	_, isOverlay := s.overlayActions[nodeID]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 
 	if !isOverlay && e.Host != nil {
 		_ = e.Host.DispatchInput(tabID, fyrebridge.FocusChangedEvent{NodeID: nodeID})
+	}
+}
+
+// FocusNode focuses nodeID in tabID and synchronizes `:focus` interaction state
+// on the Host so VSS `&:focus` rules fire immediately.
+func (e *Engine) FocusNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) {
+	e.SetFocus(tabID, nodeID)
+}
+
+// ClickHit handles a cell-space left-click on hit (where relX = clickX - hit.X).
+func (e *Engine) ClickHit(tabID fyrebridge.TabID, hit HitRect, relX int) error {
+	s := e.Session(tabID)
+	if s == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+
+	switch hit.Kind {
+	case "dialog-ok":
+		return e.RespondDialog(tabID, true, s.DialogPromptValue())
+
+	case "dialog-cancel":
+		return e.RespondDialog(tabID, false, "")
+
+	case "dialog-input":
+		// Active Prompt dialog already captures keyboard typing.
+		return nil
+
+	case "textinput":
+		if hit.NodeID != 0 {
+			e.FocusNode(tabID, hit.NodeID)
+		}
+		return nil
+
+	case "button", "checkbox", "toggle", "radio", "tab", "link", "modal-close":
+		if hit.NodeID != 0 {
+			e.FocusNode(tabID, hit.NodeID)
+		}
+		if hit.Action != "" {
+			act := strings.ToLower(strings.TrimSpace(hit.Action))
+			switch act {
+			case "retry", "reload", "back", "pop-to-root", "root":
+				return e.HandleLifecycleAction(tabID, act)
+			}
+		}
+		if hit.NodeID != 0 {
+			return e.ActivateNode(tabID, hit.NodeID)
+		}
+		return nil
+
+	case "list":
+		if hit.NodeID == 0 {
+			return nil
+		}
+		e.FocusNode(tabID, hit.NodeID)
+		node := s.Store.Node(hit.NodeID)
+		if node != nil && node.Tag == "List" {
+			if hit.RowIndex >= 0 {
+				s.SetSelectedRow(hit.NodeID, hit.RowIndex)
+			}
+			return e.ActivateNode(tabID, hit.NodeID)
+		}
+		if node != nil && node.Tag == "ListItem" && hit.RowIndex >= 0 {
+			if parentID := s.Store.ParentID(hit.NodeID); parentID != 0 {
+				s.SetSelectedRow(parentID, hit.RowIndex)
+			}
+		}
+		return e.ActivateNode(tabID, hit.NodeID)
+
+	case "table":
+		if hit.NodeID == 0 {
+			return nil
+		}
+		e.FocusNode(tabID, hit.NodeID)
+		if hit.RowIndex >= 0 {
+			s.SetSelectedRow(hit.NodeID, hit.RowIndex)
+		}
+		return e.ActivateNode(tabID, hit.NodeID)
+
+	case "slider", "stepper":
+		if hit.NodeID == 0 {
+			return nil
+		}
+		e.FocusNode(tabID, hit.NodeID)
+		delta := +1
+		switch hit.Action {
+		case "dec":
+			delta = -1
+		case "inc":
+			delta = +1
+		default:
+			if hit.W > 0 && relX < hit.W/2 {
+				delta = -1
+			}
+		}
+		return e.AdjustFocusedRange(tabID, delta)
+
+	default:
+		if hit.NodeID != 0 {
+			e.FocusNode(tabID, hit.NodeID)
+			return e.ActivateNode(tabID, hit.NodeID)
+		}
+		return nil
 	}
 }
 
@@ -683,7 +792,7 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		parentID := s.Store.ParentID(nodeID)
 		if parentID != 0 {
 			if parent := s.Store.Node(parentID); parent != nil && parent.Tag == "List" {
-				for idx, ch := range parent.Children {
+				for idx, ch := range elementChildrenByTag(parent, "ListItem") {
 					if ch != nil && ch.ID == nodeID {
 						s.SetSelectedRow(parentID, idx)
 						break

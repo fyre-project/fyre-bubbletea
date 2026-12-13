@@ -465,3 +465,270 @@ func TestControlsDialogsTerminalPresetsCollectionsChartsAndAnimations(t *testing
 	}
 }
 
+// findTextCell locates the exact 0-based terminal (x, y) cell of the middle of
+// needle inside a plain (ANSI-stripped) rendered terminal frame.
+func findTextCell(t *testing.T, frame, needle string) (int, int) {
+	t.Helper()
+	for y, line := range strings.Split(frame, "\n") {
+		if idx := strings.Index(line, needle); idx >= 0 {
+			prefixW := lipgloss.Width(line[:idx])
+			needleW := lipgloss.Width(needle)
+			return prefixW + needleW/2, y
+		}
+	}
+	t.Fatalf("text %q not found in rendered frame:\n%s", needle, frame)
+	return -1, -1
+}
+
+func sendLeftClick(model *AppModel, x, y int) *AppModel {
+	updated, _ := model.Update(tea.MouseClickMsg{
+		X:      x,
+		Y:      y,
+		Button: tea.MouseLeft,
+	})
+	return updated.(*AppModel)
+}
+
+func sendWheel(model *AppModel, x, y int, btn tea.MouseButton) *AppModel {
+	updated, _ := model.Update(tea.MouseWheelMsg{
+		X:      x,
+		Y:      y,
+		Button: btn,
+	})
+	return updated.(*AppModel)
+}
+
+func TestMouseClickCounterFormsVSSControlsSidebarAndWheel(t *testing.T) {
+	ctrl := newTestController(t, "/counter")
+	model := NewAppModel(ctrl, "/counter", 120, 36)
+
+	// 1. Verify View() enables Bubble Tea v2 MouseModeCellMotion.
+	v := model.View()
+	if v.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("View().MouseMode = %v, want MouseModeCellMotion", v.MouseMode)
+	}
+
+	// 2. /counter: click "+1" button on screen -> increments Counter 0 -> 1 AND focuses btn-inc-1 + canvas pane!
+	frame := model.RenderHeadless(120, 36, true)
+	incX, incY := findTextCell(t, frame, "+1")
+	model = sendLeftClick(model, incX, incY)
+
+	if model.pane != paneCanvas {
+		t.Fatalf("expected paneCanvas after clicking canvas button, got %v", model.pane)
+	}
+	if got := ctrl.StateSnapshot().Counter; got != 1 {
+		t.Fatalf("Counter after clicking +1 = %d, want 1", got)
+	}
+	incNode := ctrl.Session.Store.FindByAttrID("btn-inc-1")
+	if got := ctrl.Session.FocusedNodeID(); got != incNode.ID {
+		t.Fatalf("FocusedNodeID after clicking +1 = %d, want %d", got, incNode.ID)
+	}
+
+	// 3. Click sidebar route row "03 VSS 1.0 Core" -> switches from /counter to /vss and focuses sidebar!
+	frame = model.RenderHeadless(120, 36, true)
+	vssRowX, vssRowY := findTextCell(t, frame, "03 VSS 1.0 Core")
+	model = sendLeftClick(model, vssRowX, vssRowY)
+
+	if ctrl.Session.CurrentURL() != "/vss" {
+		t.Fatalf("CurrentURL after clicking sidebar VSS row = %q, want /vss", ctrl.Session.CurrentURL())
+	}
+	if model.pane != paneSidebar {
+		t.Fatalf("expected paneSidebar after clicking sidebar route row, got %v", model.pane)
+	}
+
+	// 4. /vss: click "Compact: OFF" button -> toggles VSSCompact to true!
+	frame = model.RenderHeadless(120, 36, true)
+	compactX, compactY := findTextCell(t, frame, "Compact: OFF")
+	model = sendLeftClick(model, compactX, compactY)
+
+	if !ctrl.StateSnapshot().VSSCompact {
+		t.Fatalf("expected VSSCompact == true after clicking Compact button")
+	}
+	if model.pane != paneCanvas {
+		t.Fatalf("expected paneCanvas after clicking /vss Compact button")
+	}
+
+	// 5. Click sidebar row "06 Forms" -> switch to /forms.
+	frame = model.RenderHeadless(120, 36, true)
+	formsX, formsY := findTextCell(t, frame, "06 Forms")
+	model = sendLeftClick(model, formsX, formsY)
+	if ctrl.Session.CurrentURL() != "/forms" {
+		t.Fatalf("CurrentURL = %q, want /forms", ctrl.Session.CurrentURL())
+	}
+
+	// Click TextInput ("Ada Lovelace") -> IsFocusedTextInput becomes true, and typing edits FormName!
+	frame = model.RenderHeadless(120, 36, true)
+	inputX, inputY := findTextCell(t, frame, "Ada Lovelace")
+	model = sendLeftClick(model, inputX, inputY)
+	if model.pane != paneCanvas || !ctrl.Engine.IsFocusedTextInput(ctrl.Session.ID) {
+		t.Fatalf("expected canvas focused & IsFocusedTextInput == true after clicking TextInput")
+	}
+	updated, _ := model.Update(tea.KeyPressMsg{Code: '!', Text: "!"})
+	model = updated.(*AppModel)
+	if got := ctrl.StateSnapshot().FormName; got != "Ada Lovelace!" {
+		t.Fatalf("FormName after clicking TextInput and typing '!' = %q, want Ada Lovelace!", got)
+	}
+
+	// Click Checkbox ("Receive release digests") -> toggles FormSubscribe from true to false!
+	frame = model.RenderHeadless(120, 36, true)
+	chkX, chkY := findTextCell(t, frame, "Receive release digests")
+	model = sendLeftClick(model, chkX, chkY)
+	if ctrl.StateSnapshot().FormSubscribe {
+		t.Fatalf("expected FormSubscribe toggled to false after clicking Checkbox")
+	}
+
+	// Click Stepper `[ − ]` and `[ + ]` -> decrements/increments FormWorkers!
+	frame = model.RenderHeadless(120, 36, true)
+	minusX, minusY := findTextCell(t, frame, "[ − ]")
+	model = sendLeftClick(model, minusX, minusY)
+	if got := ctrl.StateSnapshot().FormWorkers; got != 3 {
+		t.Fatalf("FormWorkers after clicking [ − ] = %g, want 3", got)
+	}
+	frame = model.RenderHeadless(120, 36, true)
+	plusX, plusY := findTextCell(t, frame, "[ + ]")
+	model = sendLeftClick(model, plusX, plusY)
+	if got := ctrl.StateSnapshot().FormWorkers; got != 4 {
+		t.Fatalf("FormWorkers after clicking [ + ] = %g, want 4", got)
+	}
+
+	// 6. Click sidebar row "05 Controls" -> click "Open Alert" -> dialog opens -> click "Enter · OK" -> dialog closes!
+	frame = model.RenderHeadless(120, 36, true)
+	ctrlRowX, ctrlRowY := findTextCell(t, frame, "05 Controls")
+	model = sendLeftClick(model, ctrlRowX, ctrlRowY)
+	if ctrl.Session.CurrentURL() != "/controls" {
+		t.Fatalf("CurrentURL = %q, want /controls", ctrl.Session.CurrentURL())
+	}
+
+	frame = model.RenderHeadless(120, 36, true)
+	alertX, alertY := findTextCell(t, frame, "Open Alert")
+	model = sendLeftClick(model, alertX, alertY)
+	if ctrl.Session.ActiveDialog() == nil {
+		t.Fatalf("expected Alert dialog opened after clicking Open Alert")
+	}
+
+	frame = model.RenderHeadless(120, 36, true)
+	okX, okY := findTextCell(t, frame, "Enter · OK")
+	model = sendLeftClick(model, okX, okY)
+	if ctrl.Session.ActiveDialog() != nil {
+		t.Fatalf("expected Alert dialog closed after clicking OK button")
+	}
+	if !strings.Contains(ctrl.StateSnapshot().LastDialogResult, "Accepted") {
+		t.Fatalf("LastDialogResult = %q, want Accepted", ctrl.StateSnapshot().LastDialogResult)
+	}
+
+	// Open Confirm dialog and click "Esc · Cancel" -> dialog closes with Cancelled!
+	frame = model.RenderHeadless(120, 36, true)
+	confX, confY := findTextCell(t, frame, "Open Confirm")
+	model = sendLeftClick(model, confX, confY)
+	if ctrl.Session.ActiveDialog() == nil {
+		t.Fatalf("expected Confirm dialog opened")
+	}
+	frame = model.RenderHeadless(120, 36, true)
+	cancelX, cancelY := findTextCell(t, frame, "Esc · Cancel")
+	model = sendLeftClick(model, cancelX, cancelY)
+	if ctrl.Session.ActiveDialog() != nil || !strings.Contains(ctrl.StateSnapshot().LastDialogResult, "Cancelled") {
+		t.Fatalf("expected Confirm dialog cancelled, active=%v result=%q", ctrl.Session.ActiveDialog(), ctrl.StateSnapshot().LastDialogResult)
+	}
+
+	// 7. /collections: click "Specs" tab, click "Fyre SwiftUI" list item, click Table row "Compose"!
+	frame = model.RenderHeadless(120, 36, true)
+	collX, collY := findTextCell(t, frame, "08 Collections")
+	model = sendLeftClick(model, collX, collY)
+
+	frame = model.RenderHeadless(120, 36, true)
+	tabX, tabY := findTextCell(t, frame, "Specs")
+	model = sendLeftClick(model, tabX, tabY)
+	if got := ctrl.StateSnapshot().ActiveTab; got != "specs" {
+		t.Fatalf("ActiveTab after clicking Specs tab = %q, want specs", got)
+	}
+
+	frame = model.RenderHeadless(120, 36, true)
+	liX, liY := findTextCell(t, frame, "Fyre SwiftUI")
+	model = sendLeftClick(model, liX, liY)
+	if got := ctrl.StateSnapshot().SelectedListItem; got != "swiftui" {
+		t.Fatalf("SelectedListItem after clicking Fyre SwiftUI = %q, want swiftui", got)
+	}
+
+	frame = model.RenderHeadless(120, 36, true)
+	tblX, tblY := findTextCell(t, frame, "text/compose+vml")
+	model = sendLeftClick(model, tblX, tblY)
+	tblNode := ctrl.Session.Store.FindByAttrID("coll-table")
+	if ctrl.Session.FocusedNodeID() != tblNode.ID || ctrl.Session.SelectedRow(tblNode.ID) != 2 {
+		t.Fatalf("after clicking table row 2: focused=%d (want %d), selectedRow=%d (want 2)",
+			ctrl.Session.FocusedNodeID(), tblNode.ID, ctrl.Session.SelectedRow(tblNode.ID))
+	}
+
+	// 8. Header [i] opens Source Inspector, tab clicks switch tabs, wheel scrolls inspector, outside click closes!
+	frame = model.RenderHeadless(120, 36, true)
+	hdrInspX, hdrInspY := findTextCell(t, frame, "[i]")
+	model = sendLeftClick(model, hdrInspX, hdrInspY)
+	if !model.inspectorOpen {
+		t.Fatalf("expected Source Inspector opened after clicking [i] in header")
+	}
+
+	frame = model.RenderHeadless(120, 36, true)
+	tab2X, tab2Y := findTextCell(t, frame, "2: bubbletea.vss")
+	model = sendLeftClick(model, tab2X, tab2Y)
+	if model.inspectorTab != 1 {
+		t.Fatalf("inspectorTab after clicking 2: bubbletea.vss = %d, want 1", model.inspectorTab)
+	}
+
+	model = sendWheel(model, model.inspectorRect.X+5, model.inspectorRect.Y+5, tea.MouseWheelDown)
+	if model.inspectorOff != 3 {
+		t.Fatalf("inspectorOff after MouseWheelDown = %d, want 3", model.inspectorOff)
+	}
+
+	// Click outside inspector -> closes cleanly!
+	model = sendLeftClick(model, 0, 0)
+	if model.inspectorOpen {
+		t.Fatalf("expected clicking outside Source Inspector to close it")
+	}
+
+	// 9. Mouse wheel over Sidebar steps routes; wheel over Canvas scrolls viewport!
+	beforeIdx := model.selectedIdx
+	model = sendWheel(model, model.sidebarRect.X+4, model.sidebarRect.Y+5, tea.MouseWheelDown)
+	if model.selectedIdx != (beforeIdx+1)%len(model.routes) {
+		t.Fatalf("selectedIdx after sidebar MouseWheelDown = %d, want %d", model.selectedIdx, (beforeIdx+1)%len(model.routes))
+	}
+	model = sendWheel(model, model.sidebarRect.X+4, model.sidebarRect.Y+5, tea.MouseWheelUp)
+	if model.selectedIdx != beforeIdx {
+		t.Fatalf("selectedIdx after sidebar MouseWheelUp = %d, want %d", model.selectedIdx, beforeIdx)
+	}
+
+	// Navigate to /forms in a shorter 120x18 window so canvas overflows and scrolls on wheel!
+	_ = ctrl.Navigate("/forms")
+	model.width, model.height = 120, 18
+	_ = model.RenderHeadless(120, 18, true)
+	if model.lastRender.TotalLines <= model.canvasRect.H {
+		t.Fatalf("expected /forms to overflow 18-row terminal (totalLines=%d, canvasH=%d)", model.lastRender.TotalLines, model.canvasRect.H)
+	}
+	model = sendWheel(model, model.canvasRect.X+5, model.canvasRect.Y+3, tea.MouseWheelDown)
+	_ = model.RenderHeadless(120, 18, true)
+	if got := ctrl.Session.ScrollOffset(); got != 3 {
+		t.Fatalf("ScrollOffset after canvas MouseWheelDown = %d, want 3", got)
+	}
+	model = sendWheel(model, model.canvasRect.X+5, model.canvasRect.Y+3, tea.MouseWheelUp)
+	_ = model.RenderHeadless(120, 18, true)
+	if got := ctrl.Session.ScrollOffset(); got != 0 {
+		t.Fatalf("ScrollOffset after canvas MouseWheelUp = %d, want 0", got)
+	}
+
+	// 10. Narrow mode (< 90 cols): clicking ▶ advances route, clicking ◀ returns to previous route!
+	_ = ctrl.Navigate("/counter")
+	narrowModel := NewAppModel(ctrl, "/counter", 64, 22)
+	narrowFrame := narrowModel.RenderHeadless(64, 22, true)
+	nextX, nextY := findTextCell(t, narrowFrame, "▶")
+	narrowModel = sendLeftClick(narrowModel, nextX, nextY)
+	if ctrl.Session.CurrentURL() != "/terminal-native" {
+		t.Fatalf("narrow URL after clicking ▶ = %q, want /terminal-native", ctrl.Session.CurrentURL())
+	}
+
+	narrowFrame = narrowModel.RenderHeadless(64, 22, true)
+	prevX, prevY := findTextCell(t, narrowFrame, "◀")
+	narrowModel = sendLeftClick(narrowModel, prevX, prevY)
+	if ctrl.Session.CurrentURL() != "/counter" {
+		t.Fatalf("narrow URL after clicking ◀ = %q, want /counter", ctrl.Session.CurrentURL())
+	}
+}
+
+

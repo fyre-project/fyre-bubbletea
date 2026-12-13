@@ -36,14 +36,48 @@ type RenderContext struct {
 	palette themePalette
 }
 
+// HitRect describes the exact cell-space bounding box of an interactive control
+// relative to (0, 0) of RenderResult.Content.
+type HitRect struct {
+	X, Y, W, H int
+	NodeID     fyrebridge.NodeID
+	Kind       string // "button", "textinput", "checkbox", "toggle", "radio", "slider", "stepper", "tab", "link", "list", "table", "dialog-ok", "dialog-cancel", "dialog-input", "modal-close"
+	RowIndex   int    // for ListItem / Table rows (or -1)
+	Action     string // optional lifecycle action / dialog action
+}
+
+// Contains reports whether cell coordinate (x, y) lies inside h.
+func (h HitRect) Contains(x, y int) bool {
+	return h.W > 0 && h.H > 0 && x >= h.X && x < h.X+h.W && y >= h.Y && y < h.Y+h.H
+}
+
 // RenderResult is the output of RenderSession.
 type RenderResult struct {
 	Content             string
+	HitRects            []HitRect
+	TotalLines          int
+	ScrollOffset        int
 	FocusableIDs        []fyrebridge.NodeID
 	Diagnostics         []fyrebridge.Diagnostic
 	ActiveLifecycleTier fyrebridge.LifecycleTemplateTier
 	HasModal            bool
 	HasDialog           bool
+}
+
+// HitTest performs a reverse-order hit test against r.HitRects so that the
+// topmost / most-specific interactive control at cell (x, y) wins.
+func (r RenderResult) HitTest(x, y int) (HitRect, bool) {
+	for i := len(r.HitRects) - 1; i >= 0; i-- {
+		if r.HitRects[i].Contains(x, y) {
+			return r.HitRects[i], true
+		}
+	}
+	return HitRect{}, false
+}
+
+type renderedBlock struct {
+	text string
+	hits []HitRect
 }
 
 type themePalette struct {
@@ -210,24 +244,54 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	ctx.SelectedRows = session.snapshotSelectedRows()
 
 	body := session.Store.Body()
-	baseContent := ""
+	var baseBlock renderedBlock
 	if body != nil {
-		baseContent = RenderNode(body, ctx, width)
+		baseBlock = renderNodeBlock(body, ctx, width)
+	}
+
+	// Apply vertical viewport scrollOffset clipping to the base document before
+	// compositing any centered overlays so overlays always sit in the visible
+	// viewport and HitRects align 1:1 with (0, 0) of RenderResult.Content.
+	totalLines := 0
+	effectiveScroll := 0
+	finalBlock := baseBlock
+	if baseBlock.text != "" {
+		lines := strings.Split(baseBlock.text, "\n")
+		totalLines = len(lines)
+		maxScroll := maxInt(0, totalLines-height)
+		effectiveScroll = session.ScrollOffset()
+		if effectiveScroll > maxScroll {
+			effectiveScroll = maxScroll
+		}
+		if effectiveScroll < 0 {
+			effectiveScroll = 0
+		}
+		if effectiveScroll != session.ScrollOffset() {
+			session.SetScrollOffset(effectiveScroll)
+		}
+		if totalLines > height || effectiveScroll > 0 {
+			end := minInt(totalLines, effectiveScroll+height)
+			visibleH := end - effectiveScroll
+			finalBlock = renderedBlock{
+				text: strings.Join(lines[effectiveScroll:end], "\n"),
+				hits: clipHits(baseBlock.hits, effectiveScroll, visibleH),
+			}
+		}
 	}
 
 	conn := session.ConnectionState()
 	var activeTier fyrebridge.LifecycleTemplateTier
 	hasModal := len(ctx.ModalNodes) > 0
-	finalContent := baseContent
 
 	// Composite VML <Modal>/<Popup> overlays over the rendered base view.
+	// While a modal is active, ONLY the overlay's HitRects remain active.
 	if hasModal {
 		modalFocusables := make([]fyrebridge.NodeID, 0)
 		savedFocusables := ctx.FocusableIDs
 		ctx.FocusableIDs = modalFocusables
 		for _, m := range ctx.ModalNodes {
-			modalStr := renderModalOverlay(m, ctx, width)
-			finalContent = compositeCentered(finalContent, modalStr, width, height)
+			modalBlock := renderModalOverlayBlock(m, ctx, width)
+			finalBlock = compositeCenteredBlock(finalBlock.text, modalBlock, width, height)
 		}
 		if len(ctx.FocusableIDs) == 0 {
 			ctx.FocusableIDs = savedFocusables
@@ -258,13 +322,13 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 				"failedURL":    failedURL,
 				"tier":         fmt.Sprintf("Tier %d (%s)", tmpl.Tier, tmpl.Tier.String()),
 			}
-			overlayBox := renderLifecycleTemplate(tmpl, overlayCtx, width)
-			if tmpl.Presentation == fyrebridge.LifecyclePresentationReplace || strings.TrimSpace(baseContent) == "" {
-				finalContent = lipgloss.Place(width, maxInt(height, lipgloss.Height(overlayBox)), lipgloss.Center, lipgloss.Center, overlayBox)
+			overlayBlock := renderLifecycleTemplateBlock(tmpl, overlayCtx, width)
+			if tmpl.Presentation == fyrebridge.LifecyclePresentationReplace || strings.TrimSpace(baseBlock.text) == "" {
+				finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(overlayBlock.text)), lipgloss.Center, lipgloss.Center, overlayBlock)
 			} else {
-				finalContent = compositeCentered(finalContent, overlayBox, width, height)
+				finalBlock = compositeCenteredBlock(finalBlock.text, overlayBlock, width, height)
 			}
-			// Lifecycle overlay buttons capture focus while active.
+			// Lifecycle overlay buttons capture focus and hits while active.
 			ctx.FocusableIDs = overlayCtx.FocusableIDs
 			ctx.OverlayActions = overlayCtx.OverlayActions
 			ctx.Diagnostics = append(ctx.Diagnostics, overlayCtx.Diagnostics...)
@@ -274,15 +338,18 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	// Native Modal Dialog overlay (Alert / Confirm / Prompt).
 	dlg := session.ActiveDialog()
 	if dlg != nil {
-		dlgBox := renderDialogOverlay(dlg, session.DialogPromptValue(), ctx.palette, width)
-		finalContent = compositeCentered(finalContent, dlgBox, width, height)
+		dlgBlock := renderDialogOverlayBlock(dlg, session.DialogPromptValue(), ctx.palette, width)
+		finalBlock = compositeCenteredBlock(finalBlock.text, dlgBlock, width, height)
 	}
 
 	session.Store.SetRenderDiagnostics(ctx.Diagnostics)
 	session.updateRenderMetadata(ctx.FocusableIDs, ctx.OverlayActions, activeTier)
 
 	return RenderResult{
-		Content:             finalContent,
+		Content:             finalBlock.text,
+		HitRects:            append([]HitRect(nil), finalBlock.hits...),
+		TotalLines:          totalLines,
+		ScrollOffset:        effectiveScroll,
 		FocusableIDs:        append([]fyrebridge.NodeID(nil), ctx.FocusableIDs...),
 		Diagnostics:         append([]fyrebridge.Diagnostic(nil), ctx.Diagnostics...),
 		ActiveLifecycleTier: activeTier,
@@ -293,8 +360,12 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 
 // RenderNode renders a single VML SubtreeNode and its descendants constrained to maxWidth.
 func RenderNode(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+	return renderNodeBlock(node, ctx, maxWidth).text
+}
+
+func renderNodeBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	if node == nil {
-		return ""
+		return renderedBlock{}
 	}
 	if ctx == nil {
 		ctx = NewRenderContext(maxWidth, 24, fyrebridge.DefaultClientProfile(), 0, 0)
@@ -307,35 +378,35 @@ func RenderNode(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 	case fyrebridge.NodeKindText:
 		txt := normalizeInlineWhitespace(node.Text)
 		if txt == "" {
-			return ""
+			return renderedBlock{}
 		}
-		return lipgloss.NewStyle().MaxWidth(maxWidth).Render(txt)
+		return renderedBlock{text: lipgloss.NewStyle().MaxWidth(maxWidth).Render(txt)}
 
 	case fyrebridge.NodeKindFragment:
-		return renderVerticalChildren(node.Children, ctx, maxWidth, 0, lipgloss.Left)
+		return renderVerticalChildrenBlock(node.Children, ctx, maxWidth, 0, lipgloss.Left)
 
 	case fyrebridge.NodeKindElement:
-		return renderElement(node, ctx, maxWidth)
+		return renderElementBlock(node, ctx, maxWidth)
 
 	default:
-		return ""
+		return renderedBlock{}
 	}
 }
 
-func renderElement(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	// Skip non-visual document metadata elements.
 	switch node.Tag {
 	case "head", "title", "meta", "link", "style", "template", "script":
-		return ""
+		return renderedBlock{}
 	case "vml":
 		for _, ch := range node.Children {
 			if ch != nil && ch.Kind == fyrebridge.NodeKindElement && ch.Tag == "body" {
-				return RenderNode(ch, ctx, maxWidth)
+				return renderNodeBlock(ch, ctx, maxWidth)
 			}
 		}
-		return renderVerticalChildren(node.Children, ctx, maxWidth, 0, lipgloss.Left)
+		return renderVerticalChildrenBlock(node.Children, ctx, maxWidth, 0, lipgloss.Left)
 	case "body":
-		return renderVStack(node, ctx, maxWidth, 1)
+		return renderVStackBlock(node, ctx, maxWidth, 1)
 	}
 
 	// Defer open Modal/Popup elements to the top-level compositor pass.
@@ -343,85 +414,85 @@ func renderElement(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth in
 		if isNodeVisible(node) {
 			ctx.ModalNodes = append(ctx.ModalNodes, node)
 		}
-		return ""
+		return renderedBlock{}
 	}
 
 	switch node.Tag {
 	// Layouts
 	case "VStack", "Column":
-		return renderVStack(node, ctx, maxWidth, 0)
+		return renderVStackBlock(node, ctx, maxWidth, 0)
 	case "HStack", "Row":
-		return renderHStack(node, ctx, maxWidth)
+		return renderHStackBlock(node, ctx, maxWidth)
 	case "Box", "Card", "Panel", "Block", "Section":
-		return renderBox(node, ctx, maxWidth)
+		return renderBoxBlock(node, ctx, maxWidth)
 	case "Grid":
-		return renderGrid(node, ctx, maxWidth)
+		return renderGridBlock(node, ctx, maxWidth)
 	case "Spacer":
-		return renderSpacer(node)
+		return renderedBlock{text: renderSpacer(node)}
 	case "Divider", "Rule":
-		return renderDivider(node, ctx, maxWidth)
+		return renderedBlock{text: renderDivider(node, ctx, maxWidth)}
 	case "ScrollView", "Viewport":
-		return renderScrollView(node, ctx, maxWidth)
+		return renderScrollViewBlock(node, ctx, maxWidth)
 
 	// Typography
 	case "Text":
-		return renderText(node, ctx, maxWidth)
+		return renderTextBlock(node, ctx, maxWidth)
 	case "Paragraph":
-		return renderParagraph(node, ctx, maxWidth)
+		return renderTextBlock(node, ctx, maxWidth)
 	case "Span":
-		return renderInlineSpan(node, ctx)
+		return renderInlineSpanBlock(node, ctx)
 	case "Markdown":
-		return renderMarkdown(node, ctx, maxWidth)
+		return renderedBlock{text: renderMarkdown(node, ctx, maxWidth)}
 	case "Badge", "Tag":
-		return renderBadge(node, ctx)
+		return renderedBlock{text: renderBadge(node, ctx)}
 	case "Code":
-		return renderCode(node, ctx, maxWidth)
+		return renderedBlock{text: renderCode(node, ctx, maxWidth)}
 
 	// Interactive Controls
 	case "Button":
-		return renderButton(node, ctx, maxWidth)
+		return renderButtonBlock(node, ctx, maxWidth)
 	case "TextInput":
-		return renderTextInput(node, ctx, maxWidth)
+		return renderTextInputBlock(node, ctx, maxWidth)
 	case "Checkbox", "Toggle":
-		return renderToggle(node, ctx, maxWidth)
+		return renderToggleBlock(node, ctx, maxWidth)
 	case "RadioGroup":
-		return renderRadioGroup(node, ctx, maxWidth)
+		return renderRadioGroupBlock(node, ctx, maxWidth)
 	case "RadioItem":
-		return renderRadioItem(node, ctx, maxWidth, false)
+		return renderRadioItemBlock(node, ctx, maxWidth, false)
 	case "Slider":
-		return renderSlider(node, ctx, maxWidth)
+		return renderSliderBlock(node, ctx, maxWidth)
 	case "Stepper":
-		return renderStepper(node, ctx, maxWidth)
+		return renderStepperBlock(node, ctx, maxWidth)
 	case "Tabs":
-		return renderTabs(node, ctx, maxWidth)
+		return renderTabsBlock(node, ctx, maxWidth)
 	case "Tab":
-		return renderVStack(node, ctx, maxWidth, 0)
+		return renderVStackBlock(node, ctx, maxWidth, 0)
 	case "Link":
-		return renderLink(node, ctx, maxWidth)
+		return renderLinkBlock(node, ctx, maxWidth)
 
 	// Data & Motion
 	case "List":
-		return renderList(node, ctx, maxWidth)
+		return renderListBlock(node, ctx, maxWidth)
 	case "ListItem":
-		return renderListItem(node, ctx, maxWidth, false)
+		return renderListItemBlock(node, ctx, maxWidth, false, -1)
 	case "Table":
-		return renderTable(node, ctx, maxWidth)
+		return renderTableBlock(node, ctx, maxWidth)
 	case "Cell", "Header":
-		return renderText(node, ctx, maxWidth)
+		return renderTextBlock(node, ctx, maxWidth)
 	case "Progress", "Gauge":
-		return renderProgress(node, ctx, maxWidth)
+		return renderedBlock{text: renderProgress(node, ctx, maxWidth)}
 	case "Sparkline":
-		return renderSparkline(node, ctx, maxWidth)
+		return renderedBlock{text: renderSparkline(node, ctx, maxWidth)}
 	case "BarChart":
-		return renderBarChart(node, ctx, maxWidth)
+		return renderedBlock{text: renderBarChart(node, ctx, maxWidth)}
 	case "Bar":
-		return renderSingleBar(node, ctx, maxWidth)
+		return renderedBlock{text: renderSingleBar(node, ctx, maxWidth)}
 	case "Spinner":
-		return renderSpinner(node, ctx, maxWidth)
+		return renderedBlock{text: renderSpinner(node, ctx, maxWidth)}
 	case "PhaseAnimator":
-		return renderPhaseAnimator(node, ctx, maxWidth)
+		return renderedBlock{text: renderPhaseAnimator(node, ctx, maxWidth)}
 	case "AnimatedCounter":
-		return renderAnimatedCounter(node, ctx, maxWidth)
+		return renderedBlock{text: renderAnimatedCounter(node, ctx, maxWidth)}
 
 	default:
 		// Fault isolation: record structured diagnostic warning and render resilient fallback.
@@ -431,7 +502,7 @@ func renderElement(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth in
 			Message:  fmt.Sprintf("unknown Bubble Tea VML element <%s>; rendered with fault-isolated fallback", node.Tag),
 			NodeID:   node.ID,
 		})
-		return renderFallbackElement(node, ctx, maxWidth)
+		return renderFallbackElementBlock(node, ctx, maxWidth)
 	}
 }
 
@@ -500,7 +571,7 @@ func collectNodeStyleStatements(node *fyrebridge.SubtreeNode) []string {
 
 // MARK: - Layout Containers
 
-func renderVStack(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, defaultGap int) string {
+func renderVStackBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, defaultGap int) renderedBlock {
 	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
 
 	gap := defaultGap
@@ -519,19 +590,19 @@ func renderVStack(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 	align := parseHorizontalPos(attrOr(node, "alignment", hints.Align))
 
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, false)
-	content := renderVerticalChildren(node.Children, ctx, innerW, gap, align)
+	content := renderVerticalChildrenBlock(node.Children, ctx, innerW, gap, align)
 
 	if hasBoxVisuals(style, hints) {
 		if hints.Width > 0 || hints.HasBorder {
 			style = style.Width(blockW)
 		}
-		return style.Render(content)
+		return wrapStyleBlock(style, content)
 	}
 	return content
 }
 
-func renderVerticalChildren(children []*fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, gap int, align lipgloss.Position) string {
-	parts := make([]string, 0, len(children))
+func renderVerticalChildrenBlock(children []*fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, gap int, align lipgloss.Position) renderedBlock {
+	parts := make([]renderedBlock, 0, len(children))
 	for _, ch := range children {
 		if ch == nil {
 			continue
@@ -539,30 +610,16 @@ func renderVerticalChildren(children []*fyrebridge.SubtreeNode, ctx *RenderConte
 		if ch.Kind == fyrebridge.NodeKindText && strings.TrimSpace(ch.Text) == "" {
 			continue
 		}
-		rendered := RenderNode(ch, ctx, maxWidth)
-		if rendered == "" && ch.Tag != "Spacer" {
+		rendered := renderNodeBlock(ch, ctx, maxWidth)
+		if rendered.text == "" && ch.Tag != "Spacer" {
 			continue
 		}
 		parts = append(parts, rendered)
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	if gap <= 0 {
-		return lipgloss.JoinVertical(align, parts...)
-	}
-	spaced := make([]string, 0, len(parts)*2-1)
-	spacer := strings.Repeat("\n", gap-1)
-	for i, p := range parts {
-		if i > 0 {
-			spaced = append(spaced, spacer)
-		}
-		spaced = append(spaced, p)
-	}
-	return lipgloss.JoinVertical(align, spaced...)
+	return joinVerticalBlocks(align, gap, parts)
 }
 
-func renderHStack(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderHStackBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
 	gap := 2
 	if v, ok := node.Attr("spacing"); ok {
@@ -596,7 +653,7 @@ func renderHStack(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 		visualChildren = append(visualChildren, ch)
 	}
 	if len(visualChildren) == 0 {
-		return ""
+		return renderedBlock{}
 	}
 
 	// Equal-column split mode for side-by-side panels/cards.
@@ -605,37 +662,37 @@ func renderHStack(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 		splitMode = true
 	}
 
-	var out string
+	var out renderedBlock
 	if splitMode {
 		cols := len(visualChildren)
 		minColW := 34
 		if innerW < cols*minColW+gap*(cols-1) {
 			// Narrow terminal adaptation: gracefully stack vertically so borders never clip!
-			out = renderVerticalChildren(visualChildren, ctx, innerW, 1, lipgloss.Left)
+			out = renderVerticalChildrenBlock(visualChildren, ctx, innerW, 1, lipgloss.Left)
 		} else {
 			colW := (innerW - gap*(cols-1)) / cols
-			rendered := make([]string, 0, cols)
+			rendered := make([]renderedBlock, 0, cols)
 			for i, ch := range visualChildren {
 				w := colW
 				if i == cols-1 {
 					// Give any remainder columns to the last item so right edges align cleanly.
 					w = innerW - (colW+gap)*(cols-1)
 				}
-				rendered = append(rendered, RenderNode(ch, ctx, w))
+				rendered = append(rendered, renderNodeBlock(ch, ctx, w))
 			}
-			out = joinHorizontalWithGap(rendered, gap, vAlign)
+			out = joinHorizontalBlocksWithGap(rendered, gap, vAlign)
 		}
 	} else if hasSpacer {
 		// Push-apart horizontal bar (left items ... spacer ... right items).
-		var leftParts, rightParts []string
+		var leftParts, rightParts []renderedBlock
 		seenSpacer := false
 		for _, ch := range visualChildren {
 			if ch.Kind == fyrebridge.NodeKindElement && ch.Tag == "Spacer" {
 				seenSpacer = true
 				continue
 			}
-			r := RenderNode(ch, ctx, innerW)
-			if r == "" {
+			r := renderNodeBlock(ch, ctx, innerW)
+			if r.text == "" {
 				continue
 			}
 			if !seenSpacer {
@@ -644,38 +701,38 @@ func renderHStack(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 				rightParts = append(rightParts, r)
 			}
 		}
-		leftStr := joinHorizontalWithGap(leftParts, gap, vAlign)
-		rightStr := joinHorizontalWithGap(rightParts, gap, vAlign)
-		lw := lipgloss.Width(leftStr)
-		rw := lipgloss.Width(rightStr)
+		leftBlk := joinHorizontalBlocksWithGap(leftParts, gap, vAlign)
+		rightBlk := joinHorizontalBlocksWithGap(rightParts, gap, vAlign)
+		lw := lipgloss.Width(leftBlk.text)
+		rw := lipgloss.Width(rightBlk.text)
 		if lw+rw+1 <= innerW {
-			pad := strings.Repeat(" ", innerW-lw-rw)
-			out = lipgloss.JoinHorizontal(vAlign, leftStr, pad, rightStr)
+			pad := renderedBlock{text: strings.Repeat(" ", innerW-lw-rw)}
+			out = joinHorizontalBlocksWithGap([]renderedBlock{leftBlk, pad, rightBlk}, 0, vAlign)
 		} else {
-			out = lipgloss.JoinVertical(lipgloss.Left, leftStr, rightStr)
+			out = joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{leftBlk, rightBlk})
 		}
 	} else {
 		// Flow layout: render items and wrap cleanly onto rows if they exceed innerW.
-		rendered := make([]string, 0, len(visualChildren))
+		rendered := make([]renderedBlock, 0, len(visualChildren))
 		for _, ch := range visualChildren {
-			r := RenderNode(ch, ctx, innerW)
-			if r != "" {
+			r := renderNodeBlock(ch, ctx, innerW)
+			if r.text != "" {
 				rendered = append(rendered, r)
 			}
 		}
-		out = wrapHorizontalItems(rendered, innerW, gap, vAlign)
+		out = wrapHorizontalBlocks(rendered, innerW, gap, vAlign)
 	}
 
 	if hasBoxVisuals(style, hints) {
 		if hints.Width > 0 || hints.HasBorder {
 			style = style.Width(blockW)
 		}
-		return style.Render(out)
+		return wrapStyleBlock(style, out)
 	}
 	return out
 }
 
-func renderBox(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderBoxBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	base := lipgloss.NewStyle()
 	isCard := node.Tag == "Card" || node.Tag == "Panel"
@@ -719,25 +776,25 @@ func renderBox(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) s
 		gap = hints.Gap
 	}
 
-	var sections []string
+	var sections []renderedBlock
 	if title := attrOr(node, "title", ""); title != "" {
 		titleStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent)
-		sections = append(sections, titleStyle.MaxWidth(innerW).Render(title))
+		sections = append(sections, renderedBlock{text: titleStyle.MaxWidth(innerW).Render(title)})
 	}
 
-	body := renderVerticalChildren(node.Children, ctx, innerW, gap, lipgloss.Left)
-	if body != "" {
+	body := renderVerticalChildrenBlock(node.Children, ctx, innerW, gap, lipgloss.Left)
+	if body.text != "" {
 		sections = append(sections, body)
 	}
-	inner := strings.Join(sections, "\n")
+	inner := joinVerticalBlocks(lipgloss.Left, 0, sections)
 
 	if expandFull || hints.Width > 0 {
 		style = style.Width(blockW)
 	}
-	return style.Render(inner)
+	return wrapStyleBlock(style, inner)
 }
 
-func renderGrid(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderGridBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, false)
 
@@ -772,7 +829,7 @@ func renderGrid(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 		}
 	}
 	if len(children) == 0 {
-		return ""
+		return renderedBlock{}
 	}
 
 	cellW := (innerW - gap*(cols-1)) / cols
@@ -780,28 +837,28 @@ func renderGrid(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 		cellW = 10
 	}
 
-	var rows []string
+	var rows []renderedBlock
 	for i := 0; i < len(children); i += cols {
 		end := i + cols
 		if end > len(children) {
 			end = len(children)
 		}
-		rowItems := make([]string, 0, end-i)
+		rowItems := make([]renderedBlock, 0, end-i)
 		for j := i; j < end; j++ {
 			w := cellW
 			if j == end-1 && end-i == cols {
 				w = innerW - (cellW+gap)*(cols-1)
 			}
-			rowItems = append(rowItems, RenderNode(children[j], ctx, w))
+			rowItems = append(rowItems, renderNodeBlock(children[j], ctx, w))
 		}
-		rows = append(rows, joinHorizontalWithGap(rowItems, gap, lipgloss.Top))
+		rows = append(rows, joinHorizontalBlocksWithGap(rowItems, gap, lipgloss.Top))
 	}
-	out := lipgloss.JoinVertical(lipgloss.Left, rows...)
+	out := joinVerticalBlocks(lipgloss.Left, 0, rows)
 	if hasBoxVisuals(style, hints) {
 		if hints.Width > 0 || hints.HasBorder {
 			style = style.Width(blockW)
 		}
-		return style.Render(out)
+		return wrapStyleBlock(style, out)
 	}
 	return out
 }
@@ -843,10 +900,21 @@ func renderDivider(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth in
 	return lineStyle.Render(strings.Repeat(ch, left)) + labelStyled + lineStyle.Render(strings.Repeat(ch, right))
 }
 
-func renderScrollView(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderScrollViewBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, hints.HasBorder)
-	content := renderVerticalChildren(node.Children, ctx, innerW, 0, lipgloss.Left)
+	content := renderVerticalChildrenBlock(node.Children, ctx, innerW, 0, lipgloss.Left)
+
+	scrollOff := 0
+	if oAttr, ok := node.Attr("offset"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(oAttr)); err == nil && n > 0 {
+			scrollOff = n
+		}
+	} else if oAttr, ok := node.Attr("scrollOffset"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(oAttr)); err == nil && n > 0 {
+			scrollOff = n
+		}
+	}
 
 	maxH := hints.Height
 	if hAttr, ok := node.Attr("height"); ok {
@@ -854,27 +922,37 @@ func renderScrollView(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 			maxH = n
 		}
 	}
-	if maxH > 0 {
-		lines := strings.Split(content, "\n")
-		if len(lines) > maxH {
-			visible := lines[:maxH-1]
-			more := fmt.Sprintf("… %d more lines", len(lines)-(maxH-1))
+	if maxH > 0 || scrollOff > 0 {
+		lines := strings.Split(content.text, "\n")
+		if scrollOff >= len(lines) {
+			scrollOff = maxInt(0, len(lines)-1)
+		}
+		sliced := lines[scrollOff:]
+		visibleH := len(sliced)
+		if maxH > 0 && len(sliced) > maxH {
+			visibleH = maxH - 1
+			visible := append([]string(nil), sliced[:visibleH]...)
+			more := fmt.Sprintf("… %d more lines", len(sliced)-visibleH)
 			visible = append(visible, ctx.palette.applyFg(lipgloss.NewStyle().Faint(true), ctx.palette.fgMuted).Render(more))
-			content = strings.Join(visible, "\n")
+			content.text = strings.Join(visible, "\n")
+			content.hits = clipHits(content.hits, scrollOff, visibleH)
+		} else {
+			content.text = strings.Join(sliced, "\n")
+			content.hits = clipHits(content.hits, scrollOff, visibleH)
 		}
 	}
 	if hasBoxVisuals(style, hints) {
 		if hints.Width > 0 || hints.HasBorder {
 			style = style.Width(blockW)
 		}
-		return style.Render(content)
+		return wrapStyleBlock(style, content)
 	}
 	return content
 }
 
 // MARK: - Typography
 
-func renderText(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderTextBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	base := lipgloss.NewStyle()
 
@@ -939,13 +1017,13 @@ func renderText(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 	}
 
 	if hasInlineChildren && raw == "" {
-		raw = renderInlineChildren(node, ctx, style)
+		inlineBlk := renderInlineChildrenBlock(node, ctx, style)
 		// Wrap rich inline line cleanly if needed.
 		if hints.Width > 0 || hints.HasBorder {
 			blockW, _ := computeContainerWidths(style, hints, maxWidth, false)
-			return style.Width(blockW).Render(raw)
+			return wrapStyleBlock(style.Width(blockW), inlineBlk)
 		}
-		return lipgloss.NewStyle().Width(maxWidth).Render(raw)
+		return wrapStyleBlock(lipgloss.NewStyle().Width(maxWidth), inlineBlk)
 	}
 
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, false)
@@ -956,12 +1034,7 @@ func renderText(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 			style = style.Width(minInt(maxWidth, blockW))
 		}
 	}
-	return style.Render(raw)
-}
-
-func renderParagraph(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
-	txt := renderText(node, ctx, maxWidth)
-	return txt
+	return renderedBlock{text: style.Render(raw)}
 }
 
 func hasRichInlineChildren(node *fyrebridge.SubtreeNode) bool {
@@ -973,8 +1046,10 @@ func hasRichInlineChildren(node *fyrebridge.SubtreeNode) bool {
 	return false
 }
 
-func renderInlineChildren(node *fyrebridge.SubtreeNode, ctx *RenderContext, parentStyle lipgloss.Style) string {
+func renderInlineChildrenBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, parentStyle lipgloss.Style) renderedBlock {
 	var sb strings.Builder
+	var hits []HitRect
+	curX := 0
 	for _, ch := range node.Children {
 		if ch == nil {
 			continue
@@ -983,27 +1058,35 @@ func renderInlineChildren(node *fyrebridge.SubtreeNode, ctx *RenderContext, pare
 		case fyrebridge.NodeKindText:
 			t := collapseSpacesKeepEdges(ch.Text)
 			if t != "" {
-				sb.WriteString(parentStyle.Render(t))
+				rendered := parentStyle.Render(t)
+				sb.WriteString(rendered)
+				curX += lipgloss.Width(rendered)
 			}
 		case fyrebridge.NodeKindElement:
+			var piece renderedBlock
 			switch ch.Tag {
 			case "Span":
-				sb.WriteString(renderInlineSpan(ch, ctx))
+				piece = renderInlineSpanBlock(ch, ctx)
 			case "Badge", "Tag":
-				sb.WriteString(renderBadge(ch, ctx))
+				piece = renderedBlock{text: renderBadge(ch, ctx)}
 			case "Code":
-				sb.WriteString(renderInlineCode(ch, ctx))
+				piece = renderedBlock{text: renderInlineCode(ch, ctx)}
 			case "Link":
-				sb.WriteString(renderLink(ch, ctx, ctx.Width))
+				piece = renderLinkBlock(ch, ctx, ctx.Width)
 			default:
-				sb.WriteString(RenderNode(ch, ctx, ctx.Width))
+				piece = renderNodeBlock(ch, ctx, ctx.Width)
 			}
+			if len(piece.hits) > 0 {
+				hits = append(hits, offsetHits(piece.hits, curX, 0)...)
+			}
+			sb.WriteString(piece.text)
+			curX += lipgloss.Width(piece.text)
 		}
 	}
-	return sb.String()
+	return renderedBlock{text: sb.String(), hits: hits}
 }
 
-func renderInlineSpan(node *fyrebridge.SubtreeNode, ctx *RenderContext) string {
+func renderInlineSpanBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext) renderedBlock {
 	pal := ctx.palette
 	base := lipgloss.NewStyle()
 	if isTruthyExplicit(node, "bold") {
@@ -1034,17 +1117,17 @@ func renderInlineSpan(node *fyrebridge.SubtreeNode, ctx *RenderContext) string {
 	style, _ := resolveNodeStyle(node, base, ctx)
 	if ctxKey := attrOr(node, "context", ""); ctxKey != "" {
 		if val, ok := ctx.LifecycleContext[ctxKey]; ok && val != "" {
-			return style.Render(val)
+			return renderedBlock{text: style.Render(val)}
 		}
 	}
 	if hasRichInlineChildren(node) {
-		return renderInlineChildren(node, ctx, style)
+		return renderInlineChildrenBlock(node, ctx, style)
 	}
 	txt := collapseSpacesKeepEdges(node.TextContent())
 	if fmtKind := strings.ToLower(attrOr(node, "format", "")); fmtKind != "" {
 		txt = applyValueFormatter(attrOr(node, "value", txt), fmtKind, attrOr(node, "currency", "USD"), attrOr(node, "decimals", ""))
 	}
-	return style.Render(txt)
+	return renderedBlock{text: style.Render(txt)}
 }
 
 func renderBadge(node *fyrebridge.SubtreeNode, ctx *RenderContext) string {
@@ -1292,7 +1375,7 @@ func formatWithCommas(absVal float64, decimals int) string {
 
 // MARK: - Interactive Controls
 
-func renderButton(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderButtonBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 
 	pal := ctx.palette
@@ -1356,10 +1439,26 @@ func renderButton(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 	} else if pal.mono && !focused && variant != "primary" && variant != "danger" && variant != "outlined" {
 		display = "[" + label + "]"
 	}
-	return style.MaxWidth(maxWidth).Render(display)
+	rendered := style.MaxWidth(maxWidth).Render(display)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		action := ""
+		if ctx.IsOverlayPass {
+			action = strings.TrimSpace(attrOr(node, "action", ""))
+		}
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "button",
+			RowIndex: -1,
+			Action:   action,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderTextInput(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderTextInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 
 	pal := ctx.palette
@@ -1431,25 +1530,36 @@ func renderTextInput(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	}
 
 	field := style.Render(inner)
-	if label == "" {
-		return field
-	}
-	lblPrefix := ""
-	if focused {
-		if pal.unicode {
-			lblPrefix = "▸ "
-		} else {
-			lblPrefix = "> "
+	rendered := field
+	if label != "" {
+		lblPrefix := ""
+		if focused {
+			if pal.unicode {
+				lblPrefix = "▸ "
+			} else {
+				lblPrefix = "> "
+			}
 		}
+		lblStyle := pal.applyFg(lipgloss.NewStyle().Bold(focused), pal.fgMuted)
+		if focused {
+			lblStyle = pal.applyFg(lblStyle, pal.borderFocus)
+		}
+		rendered = lipgloss.JoinVertical(lipgloss.Left, lblStyle.Render(lblPrefix+label), field)
 	}
-	lblStyle := pal.applyFg(lipgloss.NewStyle().Bold(focused), pal.fgMuted)
-	if focused {
-		lblStyle = pal.applyFg(lblStyle, pal.borderFocus)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "textinput",
+			RowIndex: -1,
+		}}
 	}
-	return lipgloss.JoinVertical(lipgloss.Left, lblStyle.Render(lblPrefix+label), field)
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderToggle(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 
 	pal := ctx.palette
@@ -1518,11 +1628,33 @@ func renderToggle(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 		txtStyle = txtStyle.Faint(true)
 	}
 	style, _ := resolveNodeStyle(node, txtStyle, ctx)
-	return lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + glyph + " " + style.Render(label))
+	rendered := lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + glyph + " " + style.Render(label))
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		kind := "checkbox"
+		if node.Tag == "Toggle" {
+			kind = "toggle"
+		}
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     kind,
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderRadioGroup(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderRadioGroupBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
+	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
+	blockW, innerW := computeContainerWidths(style, hints, maxWidth, hints.HasBorder)
+	childMaxW := maxWidth
+	if hasBoxVisuals(style, hints) {
+		childMaxW = innerW
+	}
+
 	selectedVal := ""
 	if node.ControlState != nil && len(node.ControlState.Selection) > 0 {
 		selectedVal = node.ControlState.Selection[0]
@@ -1530,9 +1662,9 @@ func renderRadioGroup(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 		selectedVal = attrOr(node, "value", attrOr(node, "selected", ""))
 	}
 
-	var parts []string
+	var parts []renderedBlock
 	if lbl := attrOr(node, "label", ""); lbl != "" {
-		parts = append(parts, pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fgMuted).Render(lbl))
+		parts = append(parts, renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fgMuted).Render(lbl)})
 	}
 	for _, ch := range node.Children {
 		if ch == nil || ch.Kind != fyrebridge.NodeKindElement {
@@ -1546,24 +1678,23 @@ func renderRadioGroup(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 					isSel = true
 				}
 			}
-			parts = append(parts, renderRadioItem(ch, ctx, maxWidth, isSel))
+			parts = append(parts, renderRadioItemBlock(ch, ctx, childMaxW, isSel))
 		} else {
-			parts = append(parts, RenderNode(ch, ctx, maxWidth))
+			parts = append(parts, renderNodeBlock(ch, ctx, childMaxW))
 		}
 	}
-	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
-	out := lipgloss.JoinVertical(lipgloss.Left, parts...)
+	out := joinVerticalBlocks(lipgloss.Left, 0, parts)
 	if hasBoxVisuals(style, hints) {
-		blockW, _ := computeContainerWidths(style, hints, maxWidth, hints.HasBorder)
-		return style.Width(blockW).Render(out)
+		return wrapStyleBlock(style.Width(blockW), out)
 	}
 	return out
 }
 
-func renderRadioItem(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, selected bool) string {
+func renderRadioItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, selected bool) renderedBlock {
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
+	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
 	if v, ok := node.Attr("selected"); ok && isTruthyAttr(v) {
 		selected = true
 	}
@@ -1596,13 +1727,25 @@ func renderRadioItem(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	if focused {
 		txtStyle = pal.applyFg(txtStyle.Underline(true), pal.borderFocus)
 	}
-	return lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + dot + " " + txtStyle.Render(label))
+	rendered := lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + dot + " " + txtStyle.Render(label))
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "radio",
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderSlider(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderSliderBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
+	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
 
 	val, minV, maxV := extractNumericRange(node)
 	ratio := 0.0
@@ -1643,13 +1786,25 @@ func renderSlider(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int
 	valStr := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.info).Render(readout)
 	hintStr := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render(hint)
 
-	return lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + lblStr + filled + knob + empty + valStr + hintStr)
+	rendered := lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + lblStr + filled + knob + empty + valStr + hintStr)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "slider",
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderStepper(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderStepperBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
+	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
 	val, _, _ := extractNumericRange(node)
 
 	label := attrOr(node, "label", "")
@@ -1683,14 +1838,54 @@ func renderStepper(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth in
 	if focused {
 		hint = pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render(" (←/→ or Enter)")
 	}
-	return lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + lblPart + btnStyle.Render(minus) + valStyle.Render(valText) + btnStyle.Render(plus) + hint)
+	minusRendered := btnStyle.Render(minus)
+	valRendered := valStyle.Render(valText)
+	plusRendered := btnStyle.Render(plus)
+
+	rendered := lipgloss.NewStyle().MaxWidth(maxWidth).Render(cursor + lblPart + minusRendered + valRendered + plusRendered + hint)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		// Base stepper hit rect (left half decrements, right half increments).
+		hits = append(hits, HitRect{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "stepper",
+			RowIndex: -1,
+		})
+		// Exact sub-rects on `[ − ]` and `[ + ]` so clicking either button directly
+		// always decrements/increments accurately regardless of label width.
+		minusX := lipgloss.Width(cursor) + lipgloss.Width(lblPart)
+		minusW := lipgloss.Width(minusRendered)
+		plusX := minusX + minusW + lipgloss.Width(valRendered)
+		plusW := lipgloss.Width(plusRendered)
+		if minusX+minusW <= w {
+			hits = append(hits, HitRect{
+				X: minusX, Y: 0, W: minusW, H: h,
+				NodeID:   node.ID,
+				Kind:     "stepper",
+				RowIndex: -1,
+				Action:   "dec",
+			})
+		}
+		if plusX+plusW <= w {
+			hits = append(hits, HitRect{
+				X: plusX, Y: 0, W: plusW, H: h,
+				NodeID:   node.ID,
+				Kind:     "stepper",
+				RowIndex: -1,
+				Action:   "inc",
+			})
+		}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderTabs(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderTabsBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	tabs := elementChildrenByTag(node, "Tab")
 	if len(tabs) == 0 {
-		return ""
+		return renderedBlock{}
 	}
 
 	activeVal := ""
@@ -1715,12 +1910,13 @@ func renderTabs(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 		}
 	}
 
-	headers := make([]string, 0, len(tabs))
+	headerBlocks := make([]renderedBlock, 0, len(tabs))
 	for i, tab := range tabs {
 		registerFocusable(tab, ctx)
 		lbl := attrOr(tab, "label", attrOr(tab, "title", fmt.Sprintf("Tab %d", i+1)))
 		isAct := i == activeIdx
 		isFoc := isFocused(tab, ctx)
+		disabled := tab.InteractionStates.Has(fyrebridge.InteractionDisabled)
 
 		s := lipgloss.NewStyle().Padding(0, 1)
 		if isAct {
@@ -1745,28 +1941,40 @@ func renderTabs(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 				prefix = "> "
 			}
 		}
-		headers = append(headers, s.Render(prefix+lbl))
+		tabStr := s.Render(prefix + lbl)
+		var hits []HitRect
+		if tab.ID != 0 && !disabled {
+			tw, th := lipgloss.Size(tabStr)
+			hits = []HitRect{{
+				X: 0, Y: 0, W: tw, H: th,
+				NodeID:   tab.ID,
+				Kind:     "tab",
+				RowIndex: i,
+			}}
+		}
+		headerBlocks = append(headerBlocks, renderedBlock{text: tabStr, hits: hits})
 	}
 
-	bar := wrapHorizontalItems(headers, maxWidth, 1, lipgloss.Top)
+	bar := wrapHorizontalBlocks(headerBlocks, maxWidth, 1, lipgloss.Top)
 	ruleCh := "─"
 	if !pal.unicode {
 		ruleCh = "-"
 	}
-	rule := pal.applyFg(lipgloss.NewStyle(), pal.border).Render(strings.Repeat(ruleCh, maxWidth))
+	rule := renderedBlock{text: pal.applyFg(lipgloss.NewStyle(), pal.border).Render(strings.Repeat(ruleCh, maxWidth))}
 
-	activePanel := renderVStack(tabs[activeIdx], ctx, maxWidth, 0)
-	parts := []string{bar, rule}
-	if activePanel != "" {
+	activePanel := renderVStackBlock(tabs[activeIdx], ctx, maxWidth, 0)
+	parts := []renderedBlock{bar, rule}
+	if activePanel.text != "" {
 		parts = append(parts, activePanel)
 	}
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+	return joinVerticalBlocks(lipgloss.Left, 0, parts)
 }
 
-func renderLink(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderLinkBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
+	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
 
 	label := strings.TrimSpace(node.TextContent())
 	if label == "" {
@@ -1784,16 +1992,27 @@ func renderLink(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 		}
 	}
 	style, _ := resolveNodeStyle(node, s, ctx)
-	return style.MaxWidth(maxWidth).Render(arrow + label)
+	rendered := style.MaxWidth(maxWidth).Render(arrow + label)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "link",
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
 // MARK: - Data & Motion Widgets
 
-func renderList(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderListBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	items := elementChildrenByTag(node, "ListItem")
 	if len(items) == 0 {
-		return pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render("(empty list)")
+		return renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render("(empty list)")}
 	}
 
 	selectedVal := ""
@@ -1817,7 +2036,7 @@ func renderList(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 	style, hints := resolveNodeStyle(node, base, ctx)
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, true)
 
-	rows := make([]string, 0, len(items))
+	rows := make([]renderedBlock, 0, len(items))
 	for i, item := range items {
 		isSel := i == selectedIdx
 		if !isSel && selectedIdx < 0 {
@@ -1825,16 +2044,17 @@ func renderList(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 				isSel = true
 			}
 		}
-		rows = append(rows, renderListItem(item, ctx, innerW, isSel))
+		rows = append(rows, renderListItemBlock(item, ctx, innerW, isSel, i))
 	}
-	content := lipgloss.JoinVertical(lipgloss.Left, rows...)
-	return style.Width(blockW).Render(content)
+	content := joinVerticalBlocks(lipgloss.Left, 0, rows)
+	return wrapStyleBlock(style.Width(blockW), content)
 }
 
-func renderListItem(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, selected bool) string {
+func renderListItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int, selected bool, rowIndex int) renderedBlock {
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
+	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
 
 	primary := strings.TrimSpace(node.TextContent())
 	if primary == "" {
@@ -1877,13 +2097,25 @@ func renderListItem(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 			left = left + " [" + meta + "]"
 		}
 	}
-	return rowStyle.Width(maxWidth).Render(left)
+	rendered := rowStyle.Width(maxWidth).Render(left)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "list",
+			RowIndex: rowIndex,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
 }
 
-func renderTable(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderTableBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
+	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
 
 	var headers []string
 	if hAttr := attrOr(node, "headers", ""); hAttr != "" {
@@ -1953,7 +2185,92 @@ func renderTable(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int)
 	if len(dataRows) > 0 {
 		t = t.Rows(dataRows...)
 	}
-	return t.Render()
+	rendered := t.Render()
+	var hits []HitRect
+	if node.ID != 0 && !disabled && rendered != "" {
+		tw, th := lipgloss.Size(rendered)
+		// Base table hit rect so clicking border/header focuses the table.
+		hits = append(hits, HitRect{
+			X: 0, Y: 0, W: tw, H: th,
+			NodeID:   node.ID,
+			Kind:     "table",
+			RowIndex: -1,
+		})
+		// Individual data row hit rects (emitted after container rect so reverse HitTest matches row first).
+		lines := strings.Split(rendered, "\n")
+		dataStartY := 1
+		if len(headers) > 0 {
+			dataStartY = 3
+		}
+		dataEndY := len(lines) - 1
+		if dataEndY > dataStartY && len(dataRows) > 0 {
+			dataLineCount := dataEndY - dataStartY
+			if dataLineCount == len(dataRows) {
+				for i := range dataRows {
+					hits = append(hits, HitRect{
+						X: 0, Y: dataStartY + i, W: tw, H: 1,
+						NodeID:   node.ID,
+						Kind:     "table",
+						RowIndex: i,
+					})
+				}
+			} else {
+				// Wrapped rows: locate each row's starting line by scanning forward.
+				starts := make([]int, len(dataRows))
+				cur := dataStartY
+				for i, row := range dataRows {
+					starts[i] = cur
+					if i == 0 {
+						cur++
+						continue
+					}
+					probe := firstTableRowProbe(row)
+					found := -1
+					if probe != "" {
+						for y := cur; y < dataEndY; y++ {
+							if strings.Contains(ansi.Strip(lines[y]), probe) {
+								found = y
+								break
+							}
+						}
+					}
+					if found >= cur {
+						starts[i] = found
+						cur = found + 1
+					} else if cur < dataEndY {
+						starts[i] = cur
+						cur++
+					}
+				}
+				for i := range dataRows {
+					y0 := starts[i]
+					y1 := dataEndY
+					if i+1 < len(dataRows) && starts[i+1] > y0 {
+						y1 = starts[i+1]
+					}
+					if y1 > y0 {
+						hits = append(hits, HitRect{
+							X: 0, Y: y0, W: tw, H: y1 - y0,
+							NodeID:   node.ID,
+							Kind:     "table",
+							RowIndex: i,
+						})
+					}
+				}
+			}
+		}
+	}
+	return renderedBlock{text: rendered, hits: hits}
+}
+
+func firstTableRowProbe(cells []string) string {
+	for _, c := range cells {
+		fields := strings.Fields(c)
+		if len(fields) > 0 {
+			return fields[0]
+		}
+	}
+	return ""
 }
 
 func renderProgress(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
@@ -2280,21 +2597,21 @@ func renderAnimatedCounter(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 
 // MARK: - Overlays & Fault Isolation
 
-func renderFallbackElement(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderFallbackElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
-	header := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.warning).Render(fmt.Sprintf("⚠ Fault-Isolated <%s>", node.Tag))
+	header := renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Bold(true), pal.warning).Render(fmt.Sprintf("⚠ Fault-Isolated <%s>", node.Tag))}
 	innerW := maxInt(12, maxWidth-4)
-	children := renderVerticalChildren(node.Children, ctx, innerW, 0, lipgloss.Left)
+	children := renderVerticalChildrenBlock(node.Children, ctx, innerW, 0, lipgloss.Left)
 	body := header
-	if children != "" {
-		body = lipgloss.JoinVertical(lipgloss.Left, header, children)
+	if children.text != "" {
+		body = joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{header, children})
 	}
 	box := lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(maxWidth)
 	box = pal.applyBorderFg(box, pal.warning)
-	return box.Render(body)
+	return wrapStyleBlock(box, body)
 }
 
-func renderModalOverlay(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+func renderModalOverlayBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	modalW := minInt(maxWidth-4, 62)
 	if modalW < 28 {
@@ -2305,19 +2622,23 @@ func renderModalOverlay(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	if !pal.unicode {
 		titleLine = lipgloss.NewStyle().Bold(true).Render("* " + title)
 	}
-	innerW := maxInt(16, modalW-4)
-	body := renderVerticalChildren(node.Children, ctx, innerW, 1, lipgloss.Left)
-	content := lipgloss.JoinVertical(lipgloss.Left, titleLine, "", body)
+	innerW := maxInt(16, modalW-6)
+	body := renderVerticalChildrenBlock(node.Children, ctx, innerW, 1, lipgloss.Left)
+	content := joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{
+		{text: titleLine},
+		{text: ""},
+		body,
+	})
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
 		Padding(1, 2).
 		Width(modalW)
 	box = pal.applyBg(pal.applyBorderFg(box, pal.accent), pal.surface)
-	return box.Render(content)
+	return wrapStyleBlock(box, content)
 }
 
-func renderDialogOverlay(req *fyrebridge.DialogRequest, promptVal string, pal themePalette, maxWidth int) string {
+func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, pal themePalette, maxWidth int) renderedBlock {
 	dlgW := minInt(maxWidth-4, 58)
 	if dlgW < 28 {
 		dlgW = maxWidth
@@ -2335,7 +2656,11 @@ func renderDialogOverlay(req *fyrebridge.DialogRequest, promptVal string, pal th
 	header := badge + "  " + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(title)
 	msg := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fgMuted).Render(req.Message)
 
-	sections := []string{header, "", msg}
+	sections := []renderedBlock{
+		{text: header},
+		{text: ""},
+		{text: msg},
+	}
 
 	if req.Kind == fyrebridge.DialogPrompt {
 		cursor := "█"
@@ -2344,32 +2669,65 @@ func renderDialogOverlay(req *fyrebridge.DialogRequest, promptVal string, pal th
 		}
 		inputBox := lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(innerW)
 		inputBox = pal.applyBorderFg(inputBox, pal.borderFocus)
-		sections = append(sections, "", inputBox.Render(pal.applyFg(lipgloss.NewStyle(), pal.fg).Render(promptVal)+pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render(cursor)))
+		inputStr := inputBox.Render(pal.applyFg(lipgloss.NewStyle(), pal.fg).Render(promptVal) + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render(cursor))
+		iw, ih := lipgloss.Size(inputStr)
+		sections = append(sections,
+			renderedBlock{text: ""},
+			renderedBlock{
+				text: inputStr,
+				hits: []HitRect{{
+					X: 0, Y: 0, W: iw, H: ih,
+					Kind:     "dialog-input",
+					RowIndex: -1,
+					Action:   "dialog-prompt",
+				}},
+			},
+		)
 	}
 
 	okBtn := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true).Padding(0, 1), pal.accentFg), pal.accent).Render("Enter · OK")
 	if pal.mono {
 		okBtn = lipgloss.NewStyle().Reverse(true).Render(" Enter: OK ")
 	}
-	actions := okBtn
+	okW, okH := lipgloss.Size(okBtn)
+	okBlock := renderedBlock{
+		text: okBtn,
+		hits: []HitRect{{
+			X: 0, Y: 0, W: okW, H: okH,
+			Kind:     "dialog-ok",
+			RowIndex: -1,
+			Action:   "ok",
+		}},
+	}
+	actionsBlock := okBlock
 	if req.Kind != fyrebridge.DialogAlert {
 		cancelBtn := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Padding(0, 1), pal.fg), pal.secondary).Render("Esc · Cancel")
 		if pal.mono {
 			cancelBtn = "[ Esc: Cancel ]"
 		}
-		actions = lipgloss.JoinHorizontal(lipgloss.Top, okBtn, "  ", cancelBtn)
+		cW, cH := lipgloss.Size(cancelBtn)
+		cancelBlock := renderedBlock{
+			text: cancelBtn,
+			hits: []HitRect{{
+				X: 0, Y: 0, W: cW, H: cH,
+				Kind:     "dialog-cancel",
+				RowIndex: -1,
+				Action:   "cancel",
+			}},
+		}
+		actionsBlock = joinHorizontalBlocksWithGap([]renderedBlock{okBlock, cancelBlock}, 2, lipgloss.Top)
 	}
-	sections = append(sections, "", actions)
+	sections = append(sections, renderedBlock{text: ""}, actionsBlock)
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
 		Padding(1, 2).
 		Width(dlgW)
 	box = pal.applyBg(pal.applyBorderFg(box, pal.borderFocus), pal.surface)
-	return box.Render(lipgloss.JoinVertical(lipgloss.Left, sections...))
+	return wrapStyleBlock(box, joinVerticalBlocks(lipgloss.Left, 0, sections))
 }
 
-func renderLifecycleTemplate(tmpl *fyrebridge.LifecycleTemplate, ctx *RenderContext, maxWidth int) string {
+func renderLifecycleTemplateBlock(tmpl *fyrebridge.LifecycleTemplate, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	boxW := minInt(maxWidth-4, 66)
 	if boxW < 30 {
@@ -2381,22 +2739,30 @@ func renderLifecycleTemplate(tmpl *fyrebridge.LifecycleTemplate, ctx *RenderCont
 	if pal.mono {
 		tierBadge = lipgloss.NewStyle().Reverse(true).Render(fmt.Sprintf(" VML s5 Tier %d (%s) ", tmpl.Tier, tmpl.Tier.String()))
 	}
-	body := RenderNode(tmpl.Subtree, ctx, innerW)
-	content := lipgloss.JoinVertical(lipgloss.Left, tierBadge, "", body)
+	body := renderNodeBlock(tmpl.Subtree, ctx, innerW)
+	content := joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{
+		{text: tierBadge},
+		{text: ""},
+		body,
+	})
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
 		Padding(1, 2).
 		Width(boxW)
 	box = pal.applyBg(pal.applyBorderFg(box, pal.warning), pal.surface)
-	return box.Render(content)
+	return wrapStyleBlock(box, content)
 }
 
-func compositeCentered(base, overlay string, width, height int) string {
+func compositeCenteredBlock(base string, overlay renderedBlock, width, height int) renderedBlock {
 	baseH := lipgloss.Height(base)
-	overlayW, overlayH := lipgloss.Size(overlay)
+	overlayW, overlayH := lipgloss.Size(overlay.text)
 	canvasW := maxInt(width, maxInt(lipgloss.Width(base), overlayW))
 	canvasH := maxInt(height, maxInt(baseH, overlayH+2))
+
+	if strings.TrimSpace(base) == "" {
+		return placeBlock(canvasW, canvasH, lipgloss.Center, lipgloss.Center, overlay)
+	}
 
 	x := (canvasW - overlayW) / 2
 	if x < 0 {
@@ -2409,9 +2775,304 @@ func compositeCentered(base, overlay string, width, height int) string {
 
 	comp := lipgloss.NewCompositor(
 		lipgloss.NewLayer(base).X(0).Y(0).Z(0),
-		lipgloss.NewLayer(overlay).X(x).Y(y).Z(10),
+		lipgloss.NewLayer(overlay.text).X(x).Y(y).Z(10),
 	)
-	return comp.Render()
+	return renderedBlock{
+		text: comp.Render(),
+		hits: offsetHits(overlay.hits, x, y),
+	}
+}
+
+// MARK: - HitRect & Block Composition Helpers
+
+func offsetHits(hits []HitRect, dx, dy int) []HitRect {
+	if len(hits) == 0 {
+		return nil
+	}
+	out := make([]HitRect, len(hits))
+	for i, h := range hits {
+		h.X += dx
+		h.Y += dy
+		out[i] = h
+	}
+	return out
+}
+
+func clipHits(hits []HitRect, scrollOffset, visibleHeight int) []HitRect {
+	if len(hits) == 0 || visibleHeight <= 0 {
+		return nil
+	}
+	out := make([]HitRect, 0, len(hits))
+	for _, h := range hits {
+		y0 := h.Y - scrollOffset
+		y1 := y0 + h.H
+		if y1 <= 0 || y0 >= visibleHeight {
+			continue
+		}
+		if y0 < 0 {
+			y0 = 0
+		}
+		if y1 > visibleHeight {
+			y1 = visibleHeight
+		}
+		h.Y = y0
+		h.H = y1 - y0
+		if h.H > 0 && h.W > 0 {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func clampHitsToBounds(hits []HitRect, maxW, maxH int) []HitRect {
+	if len(hits) == 0 {
+		return nil
+	}
+	out := make([]HitRect, 0, len(hits))
+	for _, h := range hits {
+		x0, y0 := h.X, h.Y
+		x1, y1 := h.X+h.W, h.Y+h.H
+		if x0 < 0 {
+			x0 = 0
+		}
+		if y0 < 0 {
+			y0 = 0
+		}
+		if maxW > 0 && x1 > maxW {
+			x1 = maxW
+		}
+		if maxH > 0 && y1 > maxH {
+			y1 = maxH
+		}
+		if x1 > x0 && y1 > y0 {
+			h.X = x0
+			h.Y = y0
+			h.W = x1 - x0
+			h.H = y1 - y0
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func styleContentOffset(style lipgloss.Style, inner string) (dx, dy int) {
+	dx = style.GetMarginLeft() + style.GetBorderLeftSize() + style.GetPaddingLeft()
+	dy = style.GetMarginTop() + style.GetBorderTopSize() + style.GetPaddingTop()
+
+	innerW, innerH := 0, 1
+	if inner != "" {
+		innerW, innerH = lipgloss.Size(inner)
+	}
+
+	if h := style.GetHeight(); h > 0 {
+		targetH := h - style.GetVerticalBorderSize()
+		paddedH := innerH + style.GetVerticalPadding()
+		if targetH > paddedH {
+			extra := targetH - paddedH
+			switch style.GetAlignVertical() {
+			case lipgloss.Center:
+				dy += extra / 2
+			case lipgloss.Bottom:
+				dy += extra
+			}
+		}
+	}
+
+	if w := style.GetWidth(); w > 0 {
+		targetW := w - style.GetHorizontalBorderSize()
+		paddedW := innerW + style.GetHorizontalPadding()
+		if targetW > paddedW {
+			extra := targetW - paddedW
+			switch style.GetAlignHorizontal() {
+			case lipgloss.Center:
+				dx += extra / 2
+			case lipgloss.Right:
+				dx += extra
+			}
+		}
+	}
+	return dx, dy
+}
+
+func wrapStyleBlock(style lipgloss.Style, inner renderedBlock) renderedBlock {
+	rendered := style.Render(inner.text)
+	if len(inner.hits) == 0 {
+		return renderedBlock{text: rendered}
+	}
+	dx, dy := styleContentOffset(style, inner.text)
+	shifted := offsetHits(inner.hits, dx, dy)
+	outW, outH := lipgloss.Size(rendered)
+	return renderedBlock{
+		text: rendered,
+		hits: clampHitsToBounds(shifted, outW, outH),
+	}
+}
+
+func joinVerticalBlocks(align lipgloss.Position, gap int, blocks []renderedBlock) renderedBlock {
+	if len(blocks) == 0 {
+		return renderedBlock{}
+	}
+	if len(blocks) == 1 {
+		return blocks[0]
+	}
+
+	maxW := 0
+	for _, b := range blocks {
+		if w := lipgloss.Width(b.text); w > maxW {
+			maxW = w
+		}
+	}
+
+	var hits []HitRect
+	parts := make([]string, 0, len(blocks)*2)
+	spacer := ""
+	if gap > 0 {
+		spacer = strings.Repeat("\n", gap-1)
+	}
+
+	curY := 0
+	for i, b := range blocks {
+		if i > 0 && gap > 0 {
+			parts = append(parts, spacer)
+			curY += gap
+		}
+		parts = append(parts, b.text)
+
+		if len(b.hits) > 0 {
+			bw := lipgloss.Width(b.text)
+			dx := 0
+			if w := maxW - bw; w > 0 {
+				switch align {
+				case lipgloss.Left:
+					dx = 0
+				case lipgloss.Right:
+					dx = w
+				default:
+					dx = int(math.Round(float64(w) * float64(align)))
+				}
+			}
+			hits = append(hits, offsetHits(b.hits, dx, curY)...)
+		}
+		curY += strings.Count(b.text, "\n") + 1
+	}
+
+	return renderedBlock{
+		text: lipgloss.JoinVertical(align, parts...),
+		hits: hits,
+	}
+}
+
+func joinHorizontalBlocksWithGap(blocks []renderedBlock, gap int, align lipgloss.Position) renderedBlock {
+	if len(blocks) == 0 {
+		return renderedBlock{}
+	}
+	if len(blocks) == 1 {
+		return blocks[0]
+	}
+
+	maxH := 0
+	texts := make([]string, len(blocks))
+	for i, b := range blocks {
+		texts[i] = b.text
+		if h := strings.Count(b.text, "\n") + 1; h > maxH {
+			maxH = h
+		}
+	}
+
+	var hits []HitRect
+	curX := 0
+	for i, b := range blocks {
+		if i > 0 && gap > 0 {
+			curX += gap
+		}
+		bw := lipgloss.Width(b.text)
+		bh := strings.Count(b.text, "\n") + 1
+		if len(b.hits) > 0 {
+			dy := 0
+			if extra := maxH - bh; extra > 0 {
+				switch align {
+				case lipgloss.Top:
+					dy = 0
+				case lipgloss.Bottom:
+					dy = extra
+				default:
+					dy = int(math.Round(float64(extra) * float64(align)))
+				}
+			}
+			hits = append(hits, offsetHits(b.hits, curX, dy)...)
+		}
+		curX += bw
+	}
+
+	return renderedBlock{
+		text: joinHorizontalWithGap(texts, gap, align),
+		hits: hits,
+	}
+}
+
+func wrapHorizontalBlocks(items []renderedBlock, maxWidth, gap int, align lipgloss.Position) renderedBlock {
+	if len(items) == 0 {
+		return renderedBlock{}
+	}
+	var rows []renderedBlock
+	var cur []renderedBlock
+	curW := 0
+
+	for _, it := range items {
+		w := lipgloss.Width(it.text)
+		addW := w
+		if len(cur) > 0 {
+			addW += gap
+		}
+		if len(cur) > 0 && curW+addW > maxWidth {
+			rows = append(rows, joinHorizontalBlocksWithGap(cur, gap, align))
+			cur = []renderedBlock{it}
+			curW = w
+		} else {
+			cur = append(cur, it)
+			curW += addW
+		}
+	}
+	if len(cur) > 0 {
+		rows = append(rows, joinHorizontalBlocksWithGap(cur, gap, align))
+	}
+	return joinVerticalBlocks(lipgloss.Left, 0, rows)
+}
+
+func placeBlock(width, height int, hPos, vPos lipgloss.Position, b renderedBlock) renderedBlock {
+	rendered := lipgloss.Place(width, height, hPos, vPos, b.text)
+	if len(b.hits) == 0 {
+		return renderedBlock{text: rendered}
+	}
+	cw, ch := lipgloss.Size(b.text)
+	dx := 0
+	if gapW := width - cw; gapW > 0 {
+		switch hPos {
+		case lipgloss.Left:
+			dx = 0
+		case lipgloss.Right:
+			dx = gapW
+		default:
+			split := int(math.Round(float64(gapW) * float64(hPos)))
+			dx = gapW - split
+		}
+	}
+	dy := 0
+	if gapH := height - ch; gapH > 0 {
+		switch vPos {
+		case lipgloss.Top:
+			dy = 0
+		case lipgloss.Bottom:
+			dy = gapH
+		default:
+			split := int(math.Round(float64(gapH) * float64(vPos)))
+			dy = gapH - split
+		}
+	}
+	return renderedBlock{
+		text: rendered,
+		hits: offsetHits(b.hits, dx, dy),
+	}
 }
 
 // MARK: - Helpers
