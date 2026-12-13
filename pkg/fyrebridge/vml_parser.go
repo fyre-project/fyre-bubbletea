@@ -1,13 +1,8 @@
 package fyrebridge
 
 import (
-	"encoding/xml"
-	"errors"
 	"fmt"
-	"io"
 	"math"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -78,175 +73,85 @@ type ParsedVMLDocument struct {
 	NodeCount int
 }
 
-var safeVMLDoctypeRe = regexp.MustCompile(`(?i)^<!doctype\s+(?:bubbletea\+vml|vml)\s*>`)
-
 // ParseVML strictly parses a VML 2.0 (`text/bubbletea+vml`) document or fragment,
 // starting NodeIDs at 1.
 func ParseVML(input string) (*ParsedVMLDocument, error) {
 	return ParseVMLWithStartID(input, 1)
 }
 
-// ParseVMLWithStartID strictly parses a VML 2.0 document or fragment, allocating
+// ParseVMLWithStartID strictly parses a VML 2.0 document or fragment via the
+// shared Zig `crane-mock` VML 2.0 parser (`crane_vml_parse_ex`), allocating
 // monotonic NodeIDs starting from startID (minimum 1).
 func ParseVMLWithStartID(input string, startID NodeID) (*ParsedVMLDocument, error) {
-	if strings.TrimSpace(strings.TrimPrefix(input, "\uFEFF")) == "" {
-		return nil, &VMLParseError{
-			Code:    "VML_EMPTY_INPUT",
-			Message: "VML input is empty",
-		}
-	}
-
-	sanitized, err := sanitizePrologAndRejectDisallowedDTD(input)
-	if err != nil {
-		return nil, err
-	}
-
 	nextID := startID
 	if nextID == 0 {
 		nextID = 1
 	}
-	nodeCount := 0
-	allocID := func() NodeID {
-		id := nextID
-		nextID++
-		nodeCount++
-		return id
-	}
 
-	dec := xml.NewDecoder(strings.NewReader(sanitized))
-	dec.Strict = true
-	dec.Entity = nil // XML 1.0 predefined entities only; never enable xml.HTMLEntity.
-
-	type frame struct {
-		node    *SubtreeNode
-		textBuf strings.Builder
-	}
-
-	var stack []*frame
-	var topLevel []*SubtreeNode
-
-	flushText := func(f *frame) {
-		if f == nil || f.textBuf.Len() == 0 {
-			return
-		}
-		raw := f.textBuf.String()
-		f.textBuf.Reset()
-		if !preservesPureWhitespace(f.node.Tag) && strings.TrimSpace(raw) == "" && strings.Contains(raw, "\n") {
-			return
-		}
-		f.node.Children = append(f.node.Children, &SubtreeNode{
-			ID:   allocID(),
-			Kind: NodeKindText,
-			Text: raw,
-		})
-	}
-
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			line, col := dec.InputPos()
-			return nil, &VMLParseError{
-				Code:    "VML_XML_SYNTAX",
-				Message: err.Error(),
-				Line:    line,
-				Column:  col,
-			}
-		}
-
-		switch t := tok.(type) {
-		case xml.Directive:
-			line, col := dec.InputPos()
-			return nil, &VMLParseError{
-				Code:    "VML_DISALLOWED_DTD",
-				Message: "disallowed XML directive or DTD declaration in VML",
-				Line:    line,
-				Column:  col,
-			}
-
-		case xml.StartElement:
-			if len(stack) > 0 {
-				flushText(stack[len(stack)-1])
-			}
-			tagName := qualifiedName(t.Name)
-			attrs := make(map[string]string, len(t.Attr))
-			for _, a := range t.Attr {
-				attrs[qualifiedAttrName(a.Name)] = a.Value
-			}
-			ctrlState := inferControlState(tagName, attrs)
-			interaction := inferInteractionStates(tagName, attrs, ctrlState)
-			node := &SubtreeNode{
-				ID:                allocID(),
-				Kind:              NodeKindElement,
-				Tag:               tagName,
-				Attributes:        attrs,
-				ControlState:      ctrlState,
-				InteractionStates: interaction,
-			}
-			stack = append(stack, &frame{node: node})
-
-		case xml.CharData:
-			if len(t) == 0 {
-				continue
-			}
-			if len(stack) == 0 {
-				if strings.TrimSpace(string(t)) != "" {
-					line, col := dec.InputPos()
-					return nil, &VMLParseError{
-						Code:    "VML_STRAY_TEXT",
-						Message: "unexpected character data outside root element",
-						Line:    line,
-						Column:  col,
+	wireBytes, errMsg, errLine, errCol, status := craneVMLParseEx(input, &nextID, false)
+	if status != 0 {
+		// Support multi-root VML fragments (e.g. `<Text>One</Text><Text>Two</Text>`)
+		// using Zig's multi-root envelope parser while preserving strict XML/DTD rejection.
+		if strings.Contains(errMsg, "Malformed XML") {
+			envNext := nextID
+			envWire, _, _, _, envStatus := craneVMLParseEx(input, &envNext, true)
+			if envStatus == 0 {
+				envRes, decErr := newWireDecoder(envWire).readEnvelopeResult()
+				if decErr == nil && envRes.Root != nil && len(envRes.Root.Children) > 1 {
+					converted := subtreeFromWire(envRes.Root)
+					frag := &SubtreeNode{
+						ID:       converted.ID,
+						Kind:     NodeKindFragment,
+						Children: converted.Children,
 					}
-				}
-				continue
-			}
-			stack[len(stack)-1].textBuf.Write(t)
-
-		case xml.EndElement:
-			if len(stack) == 0 {
-				line, col := dec.InputPos()
-				return nil, &VMLParseError{
-					Code:    "VML_UNEXPECTED_END",
-					Message: fmt.Sprintf("unexpected closing tag </%s>", qualifiedName(t.Name)),
-					Line:    line,
-					Column:  col,
+					return &ParsedVMLDocument{
+						IsFullDocument: false,
+						Root:           frag,
+						Body:           frag,
+						NextNodeID:     envNext,
+						NodeCount:      countSubtreeNodes(frag),
+					}, nil
 				}
 			}
-			top := stack[len(stack)-1]
-			flushText(top)
-			stack = stack[:len(stack)-1]
-			if len(stack) > 0 {
-				parent := stack[len(stack)-1]
-				parent.node.Children = append(parent.node.Children, top.node)
-			} else {
-				topLevel = append(topLevel, top.node)
-			}
-
-		case xml.Comment, xml.ProcInst:
-			// Comments and processing instructions are ignored in the rendered tree.
+		}
+		return nil, &VMLParseError{
+			Code:    classifyVMLParseError(errMsg),
+			Message: errMsg,
+			Line:    errLine,
+			Column:  errCol,
 		}
 	}
 
-	if len(topLevel) == 0 {
+	wroot, err := newWireDecoder(wireBytes).readSubtreeNode()
+	if err != nil {
+		return nil, &VMLParseError{
+			Code:    "VML_WIRE_DECODE",
+			Message: err.Error(),
+		}
+	}
+
+	root := subtreeFromWire(wroot)
+	if root == nil {
 		return nil, &VMLParseError{
 			Code:    "VML_MISSING_ROOT",
 			Message: "VML document did not contain a root element",
 		}
 	}
 
-	doc := &ParsedVMLDocument{
-		NextNodeID: nextID,
-		NodeCount:  nodeCount,
+	allocID := func() NodeID {
+		id := nextID
+		nextID++
+		return id
 	}
 
-	if len(topLevel) == 1 && topLevel[0].Kind == NodeKindElement && topLevel[0].Tag == "vml" {
+	doc := &ParsedVMLDocument{
+		Root: root,
+	}
+
+	if root.Kind == NodeKindElement && root.Tag == "vml" {
 		doc.IsFullDocument = true
-		doc.Root = topLevel[0]
-		for _, child := range doc.Root.Children {
-			if child.Kind != NodeKindElement {
+		for _, child := range root.Children {
+			if child == nil || child.Kind != NodeKindElement {
 				continue
 			}
 			switch child.Tag {
@@ -258,199 +163,63 @@ func ParseVMLWithStartID(input string, startID NodeID) (*ParsedVMLDocument, erro
 				}
 			}
 		}
-		doc.NextNodeID = nextID
-		doc.NodeCount = nodeCount
-		return doc, nil
+	} else {
+		doc.Body = root
 	}
 
-	if len(topLevel) == 1 {
-		doc.Root = topLevel[0]
-		doc.Body = topLevel[0]
-	} else {
-		frag := &SubtreeNode{
-			ID:       allocID(),
-			Kind:     NodeKindFragment,
-			Children: topLevel,
-		}
-		doc.Root = frag
-		doc.Body = frag
-	}
 	doc.NextNodeID = nextID
-	doc.NodeCount = nodeCount
+	doc.NodeCount = countSubtreeNodes(root)
 	return doc, nil
 }
 
-// sanitizePrologAndRejectDisallowedDTD strips an optional UTF-8 BOM, rejects
-// any DTD internal subset, external DTD (SYSTEM/PUBLIC), ENTITY, ATTLIST,
-// ELEMENT, or NOTATION declaration anywhere outside comments/PIs/CDATA, and
-// blanks out a single safe leading `<!doctype bubbletea+vml>` or `<!doctype vml>`
-// with spaces (preserving newlines for accurate error line numbers).
-func sanitizePrologAndRejectDisallowedDTD(vml string) (string, error) {
-	src := strings.TrimPrefix(vml, "\uFEFF")
-	n := len(src)
-	i := 0
-	line := 1
-	col := 1
-	inProlog := true
-	safeStart := -1
-	safeEnd := -1
+// SerializeVML iteratively serializes a SubtreeNode tree back into deterministic
+// case-preserving XML (attributes sorted lexicographically) via `crane_vml_serialize`.
+func SerializeVML(root *SubtreeNode) string {
+	if root == nil {
+		return ""
+	}
+	s, ok := craneVMLSerialize(subtreeToWire(root))
+	if !ok {
+		return ""
+	}
+	return s
+}
 
-	for i < n {
-		ch := src[i]
-		if ch == '<' {
-			// Processing instruction: <? ... ?>
-			if i+1 < n && src[i+1] == '?' {
-				startLine, startCol := line, col
-				i += 2
-				col += 2
-				closed := false
-				for i < n {
-					if src[i] == '?' && i+1 < n && src[i+1] == '>' {
-						i += 2
-						col += 2
-						closed = true
-						break
-					}
-					if src[i] == '\n' {
-						line++
-						col = 1
-					} else {
-						col++
-					}
-					i++
-				}
-				if !closed {
-					return "", &VMLParseError{
-						Code:    "VML_UNTERMINATED_PI",
-						Message: "unterminated XML processing instruction",
-						Line:    startLine,
-						Column:  startCol,
-					}
-				}
-				continue
-			}
+func classifyVMLParseError(msg string) string {
+	switch {
+	case strings.Contains(msg, "Empty VML"):
+		return "VML_EMPTY_INPUT"
+	case strings.Contains(msg, "security violation"):
+		return "VML_DISALLOWED_DTD"
+	case strings.Contains(msg, "depth limit"):
+		return "VML_DEPTH_LIMIT"
+	case strings.Contains(msg, "node count limit"):
+		return "VML_NODE_LIMIT"
+	default:
+		return "VML_XML_SYNTAX"
+	}
+}
 
-			// Comment: <!-- ... -->
-			if strings.HasPrefix(src[i:], "<!--") {
-				startLine, startCol := line, col
-				i += 4
-				col += 4
-				closed := false
-				for i < n {
-					if strings.HasPrefix(src[i:], "-->") {
-						i += 3
-						col += 3
-						closed = true
-						break
-					}
-					if src[i] == '\n' {
-						line++
-						col = 1
-					} else {
-						col++
-					}
-					i++
-				}
-				if !closed {
-					return "", &VMLParseError{
-						Code:    "VML_UNTERMINATED_COMMENT",
-						Message: "unterminated XML comment",
-						Line:    startLine,
-						Column:  startCol,
-					}
-				}
-				continue
-			}
-
-			// CDATA section: <![CDATA[ ... ]]>
-			if strings.HasPrefix(src[i:], "<![CDATA[") {
-				startLine, startCol := line, col
-				i += 9
-				col += 9
-				closed := false
-				for i < n {
-					if strings.HasPrefix(src[i:], "]]>") {
-						i += 3
-						col += 3
-						closed = true
-						break
-					}
-					if src[i] == '\n' {
-						line++
-						col = 1
-					} else {
-						col++
-					}
-					i++
-				}
-				if !closed {
-					return "", &VMLParseError{
-						Code:    "VML_UNTERMINATED_CDATA",
-						Message: "unterminated CDATA section",
-						Line:    startLine,
-						Column:  startCol,
-					}
-				}
-				continue
-			}
-
-			// Any <! markup declaration: DOCTYPE, ENTITY, ATTLIST, ELEMENT, NOTATION, ...
-			if i+1 < n && src[i+1] == '!' {
-				if inProlog && safeStart < 0 {
-					if loc := safeVMLDoctypeRe.FindStringIndex(src[i:]); loc != nil && loc[0] == 0 {
-						safeStart = i
-						safeEnd = i + loc[1]
-						for k := safeStart; k < safeEnd; k++ {
-							if src[k] == '\n' {
-								line++
-								col = 1
-							} else {
-								col++
-							}
-						}
-						i = safeEnd
-						continue
-					}
-				}
-				return "", &VMLParseError{
-					Code:    "VML_DISALLOWED_DTD",
-					Message: "disallowed XML DTD, internal subset, or entity declaration in VML",
-					Line:    line,
-					Column:  col,
-				}
-			}
-
-			// First opening tag closes the XML prolog.
-			if i+1 < n && src[i+1] != '/' {
-				inProlog = false
+func countSubtreeNodes(root *SubtreeNode) int {
+	if root == nil {
+		return 0
+	}
+	count := 0
+	stack := []*SubtreeNode{root}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		count++
+		for _, ch := range cur.Children {
+			if ch != nil {
+				stack = append(stack, ch)
 			}
 		}
-
-		if ch == '\n' {
-			line++
-			col = 1
-		} else {
-			col++
-		}
-		i++
 	}
-
-	if safeStart < 0 {
-		return src, nil
-	}
-
-	var out strings.Builder
-	out.Grow(len(src))
-	out.WriteString(src[:safeStart])
-	for k := safeStart; k < safeEnd; k++ {
-		if src[k] == '\n' || src[k] == '\r' {
-			out.WriteByte(src[k])
-		} else {
-			out.WriteByte(' ')
-		}
-	}
-	out.WriteString(src[safeEnd:])
-	return out.String(), nil
+	return count
 }
 
 func extractHeadMetadata(head *SubtreeNode, allocID func() NodeID) HeadMetadata {
@@ -548,7 +317,6 @@ func extractHeadMetadata(head *SubtreeNode, allocID func() NodeID) HeadMetadata 
 			}
 
 		default:
-			// Also support VML §5 direct-child `<Box template="connecting" presentation="overlay">` form.
 			if tmplName, ok := child.Attributes["template"]; ok {
 				if kind, valid := ParseLifecycleTemplateKind(tmplName); valid {
 					pres := ParseLifecyclePresentation(child.Attributes["presentation"])
@@ -566,39 +334,6 @@ func extractHeadMetadata(head *SubtreeNode, allocID func() NodeID) HeadMetadata 
 	}
 
 	return meta
-}
-
-func qualifiedName(n xml.Name) string {
-	if n.Space == "" {
-		return n.Local
-	}
-	// If encoding/xml resolved a default xmlns URI (contains ':'), preserve Local tag name.
-	if strings.Contains(n.Space, ":") {
-		return n.Local
-	}
-	return n.Space + ":" + n.Local
-}
-
-func qualifiedAttrName(n xml.Name) string {
-	if n.Space == "" {
-		return n.Local
-	}
-	if n.Space == "xmlns" {
-		return "xmlns:" + n.Local
-	}
-	if strings.Contains(n.Space, ":") {
-		return n.Local
-	}
-	return n.Space + ":" + n.Local
-}
-
-func preservesPureWhitespace(tag string) bool {
-	switch tag {
-	case "Text", "Code", "Pre", "TextArea", "style", "script", "title":
-		return true
-	default:
-		return false
-	}
 }
 
 func parseBoolAttr(raw string) bool {
@@ -635,201 +370,104 @@ func parseCSVTokens(raw string) []string {
 	return out
 }
 
-func inferControlState(tag string, attrs map[string]string) *ControlState {
-	switch tag {
-	case "TextInput", "TextArea", "Input", "SearchInput":
-		val := attrs["value"]
-		if val == "" {
-			val = attrs["text"]
-		}
-		cs := TextControlState(val)
-		return &cs
-
-	case "Checkbox", "Toggle", "Switch", "Radio":
-		checked := false
-		if v, ok := attrs["checked"]; ok {
-			checked = parseBoolAttr(v)
-		} else if v, ok := attrs["selected"]; ok {
-			checked = parseBoolAttr(v)
-		} else if v, ok := attrs["isOn"]; ok {
-			checked = parseBoolAttr(v)
-		}
-		cs := BoolControlState(checked)
-		return &cs
-
-	case "Slider", "Progress", "NumberInput", "Stepper":
-		var minPtr, maxPtr, stepPtr *float64
-		if v, ok := parseFiniteFloat(attrs["min"]); ok {
-			minPtr = &v
-		}
-		if v, ok := parseFiniteFloat(attrs["max"]); ok {
-			maxPtr = &v
-		}
-		if v, ok := parseFiniteFloat(attrs["step"]); ok {
-			stepPtr = &v
-		}
-		val := 0.0
-		if v, ok := parseFiniteFloat(attrs["value"]); ok {
-			val = v
-		} else if minPtr != nil {
-			val = *minPtr
-		}
-		cs := NumberControlState(val, minPtr, maxPtr, stepPtr)
-		return &cs
-
-	case "Select", "List", "Tabs", "TabBar", "Table", "Picker":
-		isMulti := false
-		if v, ok := attrs["multiple"]; ok {
-			isMulti = parseBoolAttr(v)
-		}
-		var vals []string
-		if raw, ok := attrs["values"]; ok {
-			vals = parseCSVTokens(raw)
-		} else {
-			single := attrs["selection"]
-			if single == "" {
-				single = attrs["selected"]
-			}
-			if single == "" {
-				single = attrs["value"]
-			}
-			if single != "" {
-				if isMulti {
-					vals = parseCSVTokens(single)
-				} else {
-					vals = []string{single}
-				}
-			}
-		}
-		cs := SelectionControlState(vals...)
-		return &cs
-
-	default:
-		return nil
+// enrichBubbleTeaNode fills in Bubble Tea dialect control states & derived interaction
+// states for Bubble Tea tags beyond the generic cross-dialect defaults inferred in Zig.
+func enrichBubbleTeaNode(n *SubtreeNode) {
+	if n == nil || n.Kind != NodeKindElement {
+		return
 	}
-}
-
-func inferInteractionStates(tag string, attrs map[string]string, ctrl *ControlState) InteractionStates {
-	states := InteractionNone
-	if v, ok := attrs["disabled"]; ok && parseBoolAttr(v) {
-		states = states.With(InteractionDisabled)
-	}
-	if v, ok := attrs["enabled"]; ok && !parseBoolAttr(v) {
-		states = states.With(InteractionDisabled)
-	}
-	if ctrl != nil && ctrl.Kind == ControlStateBool && ctrl.Bool {
-		states = states.With(InteractionChecked)
-	} else if (tag == "Tab" || tag == "Option" || tag == "ListItem") && attrs["selected"] != "" && parseBoolAttr(attrs["selected"]) {
-		states = states.With(InteractionChecked)
-	}
-	return states
-}
-
-// SerializeVML iteratively serializes a SubtreeNode tree back into deterministic
-// case-preserving XML (attributes sorted lexicographically).
-func SerializeVML(root *SubtreeNode) string {
-	if root == nil {
-		return ""
-	}
-	type workItem struct {
-		node     *SubtreeNode
-		closeTag string
-	}
-	var sb strings.Builder
-	stack := []workItem{{node: root}}
-
-	for len(stack) > 0 {
-		item := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		if item.closeTag != "" {
-			sb.WriteString("</")
-			sb.WriteString(item.closeTag)
-			sb.WriteByte('>')
-			continue
-		}
-
-		cur := item.node
-		if cur == nil {
-			continue
-		}
-
-		switch cur.Kind {
-		case NodeKindText:
-			writeEscapedXMLText(&sb, cur.Text)
-
-		case NodeKindFragment:
-			for i := len(cur.Children) - 1; i >= 0; i-- {
-				if cur.Children[i] != nil {
-					stack = append(stack, workItem{node: cur.Children[i]})
-				}
+	attrs := n.Attributes
+	if n.ControlState == nil {
+		switch n.Tag {
+		case "TextArea", "Input", "SearchInput":
+			val := attrs["value"]
+			if val == "" {
+				val = attrs["text"]
 			}
+			cs := TextControlState(val)
+			n.ControlState = &cs
 
-		case NodeKindElement:
-			tag := cur.Tag
-			if tag == "" {
-				tag = "div"
+		case "Radio":
+			checked := false
+			if v, ok := attrs["checked"]; ok {
+				checked = parseBoolAttr(v)
+			} else if v, ok := attrs["selected"]; ok {
+				checked = parseBoolAttr(v)
+			} else if v, ok := attrs["isOn"]; ok {
+				checked = parseBoolAttr(v)
 			}
-			sb.WriteByte('<')
-			sb.WriteString(tag)
-			if len(cur.Attributes) > 0 {
-				keys := make([]string, 0, len(cur.Attributes))
-				for k := range cur.Attributes {
-					keys = append(keys, k)
-				}
-				sort.Strings(keys)
-				for _, k := range keys {
-					sb.WriteByte(' ')
-					sb.WriteString(k)
-					sb.WriteString(`="`)
-					writeEscapedXMLAttr(&sb, cur.Attributes[k])
-					sb.WriteByte('"')
-				}
+			cs := BoolControlState(checked)
+			n.ControlState = &cs
+
+		case "Progress", "NumberInput":
+			var minPtr, maxPtr, stepPtr *float64
+			if v, ok := parseFiniteFloat(attrs["min"]); ok {
+				minPtr = &v
 			}
-			if len(cur.Children) == 0 {
-				sb.WriteString("/>")
+			if v, ok := parseFiniteFloat(attrs["max"]); ok {
+				maxPtr = &v
+			}
+			if v, ok := parseFiniteFloat(attrs["step"]); ok {
+				stepPtr = &v
+			}
+			val := 0.0
+			if v, ok := parseFiniteFloat(attrs["value"]); ok {
+				val = v
+			} else if minPtr != nil {
+				val = *minPtr
+			}
+			cs := NumberControlState(val, minPtr, maxPtr, stepPtr)
+			n.ControlState = &cs
+
+		case "Select", "List", "Tabs", "TabBar", "Table":
+			isMulti := false
+			if v, ok := attrs["multiple"]; ok {
+				isMulti = parseBoolAttr(v)
+			}
+			var vals []string
+			if raw, ok := attrs["values"]; ok {
+				vals = parseCSVTokens(raw)
 			} else {
-				sb.WriteByte('>')
-				stack = append(stack, workItem{closeTag: tag})
-				for i := len(cur.Children) - 1; i >= 0; i-- {
-					if cur.Children[i] != nil {
-						stack = append(stack, workItem{node: cur.Children[i]})
+				single := attrs["selection"]
+				if single == "" {
+					single = attrs["selected"]
+				}
+				if single == "" {
+					single = attrs["value"]
+				}
+				if single != "" {
+					if isMulti {
+						vals = parseCSVTokens(single)
+					} else {
+						vals = []string{single}
 					}
 				}
 			}
+			cs := SelectionControlState(vals...)
+			n.ControlState = &cs
+		}
+	} else {
+		// Ensure Slider/Stepper without explicit `value` default to `min` when present.
+		if (n.Tag == "Slider" || n.Tag == "Stepper") && n.ControlState.Kind == ControlStateNumber {
+			if _, hasVal := attrs["value"]; !hasVal && n.ControlState.Min != nil {
+				n.ControlState.Number = *n.ControlState.Min
+			}
 		}
 	}
-	return sb.String()
-}
 
-func writeEscapedXMLText(sb *strings.Builder, s string) {
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '&':
-			sb.WriteString("&amp;")
-		case '<':
-			sb.WriteString("&lt;")
-		case '>':
-			sb.WriteString("&gt;")
-		default:
-			sb.WriteByte(s[i])
-		}
+	if v, ok := attrs["disabled"]; ok && !parseBoolAttr(v) {
+		n.InteractionStates = n.InteractionStates.Without(InteractionDisabled)
 	}
-}
-
-func writeEscapedXMLAttr(sb *strings.Builder, s string) {
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '&':
-			sb.WriteString("&amp;")
-		case '<':
-			sb.WriteString("&lt;")
-		case '>':
-			sb.WriteString("&gt;")
-		case '"':
-			sb.WriteString("&quot;")
-		default:
-			sb.WriteByte(s[i])
+	if v, ok := attrs["enabled"]; ok && !parseBoolAttr(v) {
+		n.InteractionStates = n.InteractionStates.With(InteractionDisabled)
+	}
+	if n.ControlState != nil && n.ControlState.Kind == ControlStateBool {
+		if n.ControlState.Bool {
+			n.InteractionStates = n.InteractionStates.With(InteractionChecked)
+		} else {
+			n.InteractionStates = n.InteractionStates.Without(InteractionChecked)
 		}
+	} else if (n.Tag == "Tab" || n.Tag == "Option" || n.Tag == "ListItem") && attrs["selected"] != "" && parseBoolAttr(attrs["selected"]) {
+		n.InteractionStates = n.InteractionStates.With(InteractionChecked)
 	}
 }

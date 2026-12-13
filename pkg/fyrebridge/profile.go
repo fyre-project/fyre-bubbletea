@@ -203,8 +203,28 @@ func DetectClientProfile() ClientProfile {
 	return p
 }
 
-// AcceptHeader formats p as an RFC 9110 `Accept` header value for `text/bubbletea+vml`.
+// AcceptHeader formats p as an RFC 9110 `Accept` header value for `text/bubbletea+vml`
+// via the shared Zig `crane-mock` engine (`crane_accept_format`).
 func (p ClientProfile) AcceptHeader() string {
+	hdr, ok := craneAcceptFormat(clientProfileToWire(p))
+	if !ok {
+		return VMLMediaType
+	}
+	return hdr
+}
+
+// ParseAcceptHeader parses an RFC 9110 `Accept` header carrying either
+// `text/bubbletea+vml` or legacy `application/bubbletea+vml` via the shared
+// Zig `crane-mock` engine (`crane_accept_parse_detailed`).
+func ParseAcceptHeader(header string) (ClientProfile, bool) {
+	wp, _, ok := craneAcceptParseDetailed(header, Dialect)
+	if !ok {
+		return ClientProfile{}, false
+	}
+	return clientProfileFromWire(wp), true
+}
+
+func clientProfileToWire(p ClientProfile) wireClientProfile {
 	target := p.Target
 	if target == "" {
 		target = TargetDesktop
@@ -234,106 +254,105 @@ func (p ClientProfile) AcceptHeader() string {
 		osName = runtime.GOOS
 	}
 
-	parts := []string{
-		VMLMediaType,
-		"target=" + formatRFC9110TokenOrQuoted(string(target)),
-		"color-depth=" + formatRFC9110TokenOrQuoted(string(depth)),
-		"color-scheme=" + formatRFC9110TokenOrQuoted(string(scheme)),
-		"cols=" + strconv.Itoa(cols),
-		"rows=" + strconv.Itoa(rows),
-		"unicode=" + strconv.FormatBool(p.Unicode),
-		"mouse=" + strconv.FormatBool(p.Mouse),
-		"locale=" + formatRFC9110TokenOrQuoted(locale),
-		"os=" + formatRFC9110TokenOrQuoted(osName),
-	}
+	params := make([]wireKV, 0, 11)
+	params = append(params,
+		wireKV{Key: "target", Value: stripHeaderCtl(string(target))},
+		wireKV{Key: "color-depth", Value: stripHeaderCtl(string(depth))},
+		wireKV{Key: "color-scheme", Value: stripHeaderCtl(string(scheme))},
+		wireKV{Key: "cols", Value: strconv.Itoa(cols)},
+		wireKV{Key: "rows", Value: strconv.Itoa(rows)},
+		wireKV{Key: "unicode", Value: strconv.FormatBool(p.Unicode)},
+		wireKV{Key: "mouse", Value: strconv.FormatBool(p.Mouse)},
+		wireKV{Key: "locale", Value: stripHeaderCtl(locale)},
+		wireKV{Key: "os", Value: stripHeaderCtl(osName)},
+	)
 	if term := strings.TrimSpace(p.Term); term != "" {
-		parts = append(parts, "term="+formatRFC9110TokenOrQuoted(term))
+		params = append(params, wireKV{Key: "term", Value: stripHeaderCtl(term)})
 	}
-	parts = append(parts, "reduced-motion="+strconv.FormatBool(p.ReducedMotion))
-	return strings.Join(parts, "; ")
+	params = append(params, wireKV{Key: "reduced-motion", Value: strconv.FormatBool(p.ReducedMotion)})
+
+	return wireClientProfile{
+		Dialect:   Dialect,
+		MediaType: VMLMediaType,
+		Params:    params,
+	}
 }
 
-// ParseAcceptHeader parses an RFC 9110 `Accept` header carrying either
-// `text/bubbletea+vml` or legacy `application/bubbletea+vml`.
-func ParseAcceptHeader(header string) (ClientProfile, bool) {
-	ranges := splitOutsideQuotes(header, ',')
-	for _, r := range ranges {
-		segments := splitOutsideQuotes(r, ';')
-		if len(segments) == 0 {
-			continue
-		}
-		mediaType := strings.ToLower(strings.TrimSpace(segments[0]))
-		if mediaType != VMLMediaType && mediaType != LegacyVMLMediaType {
-			continue
-		}
+func clientProfileFromWire(wp wireClientProfile) ClientProfile {
+	p := DefaultClientProfile()
+	p.Dialect = Dialect
 
-		params := make(map[string]string, len(segments)-1)
-		for _, seg := range segments[1:] {
-			seg = strings.TrimSpace(seg)
-			eq := strings.IndexByte(seg, '=')
-			if eq <= 0 {
-				continue
-			}
-			key := strings.ToLower(strings.TrimSpace(seg[:eq]))
-			val := unquoteRFC9110(strings.TrimSpace(seg[eq+1:]))
-			params[key] = val
-		}
-
-		p := DefaultClientProfile()
-		p.Dialect = Dialect
-
-		if v, ok := params["target"]; ok {
+	for _, kv := range wp.Params {
+		v := kv.Value
+		switch strings.ToLower(kv.Key) {
+		case "target":
 			if t, valid := ParseTerminalTarget(v); valid {
 				p.Target = t
 			}
-		}
-		if v, ok := params["color-depth"]; ok {
+		case "color-depth":
 			if d, valid := ParseColorDepth(v); valid {
 				p.ColorDepth = d
 			}
-		}
-		if v, ok := params["color-scheme"]; ok {
+		case "color-scheme":
 			if s, valid := ParseColorScheme(v); valid {
 				p.ColorScheme = s
 			}
-		}
-		if v, ok := params["cols"]; ok {
+		case "cols":
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
 				p.Cols = n
 			}
-		}
-		if v, ok := params["rows"]; ok {
+		case "rows":
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
 				p.Rows = n
 			}
-		}
-		if v, ok := params["unicode"]; ok {
+		case "unicode":
 			if b, valid := parseStrictBoolParam(v); valid {
 				p.Unicode = b
 			}
-		}
-		if v, ok := params["mouse"]; ok {
+		case "mouse":
 			if b, valid := parseStrictBoolParam(v); valid {
 				p.Mouse = b
 			}
-		}
-		if v, ok := params["locale"]; ok && strings.TrimSpace(v) != "" {
-			p.Locale = strings.TrimSpace(v)
-		}
-		if v, ok := params["os"]; ok && strings.TrimSpace(v) != "" {
-			p.OS = strings.TrimSpace(v)
-		}
-		if v, ok := params["term"]; ok && strings.TrimSpace(v) != "" {
-			p.Term = strings.TrimSpace(v)
-		}
-		if v, ok := params["reduced-motion"]; ok {
+		case "locale":
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				p.Locale = trimmed
+			}
+		case "os":
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				p.OS = trimmed
+			}
+		case "term":
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				p.Term = trimmed
+			}
+		case "reduced-motion":
 			if b, valid := parseStrictBoolParam(v); valid {
 				p.ReducedMotion = b
 			}
 		}
-		return p, true
 	}
-	return ClientProfile{}, false
+	return p
+}
+
+func stripHeaderCtl(raw string) string {
+	hasCtl := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7F {
+			hasCtl = true
+			break
+		}
+	}
+	if !hasCtl {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= 0x20 && raw[i] != 0x7F {
+			b.WriteByte(raw[i])
+		}
+	}
+	return b.String()
 }
 
 func parseStrictBoolParam(raw string) (bool, bool) {
@@ -358,100 +377,4 @@ func normalizeLocaleEnv(raw string) string {
 		return "en-US"
 	}
 	return strings.ReplaceAll(base, "_", "-")
-}
-
-func isRFC9110Token(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		ok := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
-		if !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func formatRFC9110TokenOrQuoted(raw string) string {
-	var clean strings.Builder
-	clean.Grow(len(raw))
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if c >= 0x20 && c != 0x7F {
-			clean.WriteByte(c)
-		}
-	}
-	cleaned := clean.String()
-	if isRFC9110Token(cleaned) {
-		return cleaned
-	}
-	var quoted strings.Builder
-	quoted.Grow(len(cleaned) + 2)
-	quoted.WriteByte('"')
-	for i := 0; i < len(cleaned); i++ {
-		c := cleaned[i]
-		if c == '"' || c == '\\' {
-			quoted.WriteByte('\\')
-		}
-		quoted.WriteByte(c)
-	}
-	quoted.WriteByte('"')
-	return quoted.String()
-}
-
-func unquoteRFC9110(raw string) string {
-	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-		inner := raw[1 : len(raw)-1]
-		var out strings.Builder
-		out.Grow(len(inner))
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\\' && i+1 < len(inner) {
-				i++
-				out.WriteByte(inner[i])
-			} else {
-				out.WriteByte(inner[i])
-			}
-		}
-		return out.String()
-	}
-	return raw
-}
-
-func splitOutsideQuotes(input string, sep byte) []string {
-	var out []string
-	var cur strings.Builder
-	inQuotes := false
-	escaped := false
-
-	for i := 0; i < len(input); i++ {
-		c := input[i]
-		if escaped {
-			cur.WriteByte(c)
-			escaped = false
-			continue
-		}
-		if inQuotes && c == '\\' {
-			cur.WriteByte(c)
-			escaped = true
-			continue
-		}
-		if c == '"' {
-			inQuotes = !inQuotes
-			cur.WriteByte(c)
-			continue
-		}
-		if !inQuotes && c == sep {
-			out = append(out, cur.String())
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	out = append(out, cur.String())
-	return out
 }

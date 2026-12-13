@@ -26,7 +26,7 @@ Fyre Bubble Tea translates live server-driven VML trees, atomic `RenderOp` diffs
 
 | Package | Description |
 | --- | --- |
-| **`pkg/fyrebridge`** | Pure Go stdlib VML 2.0 strict case-preserving XML parser (with DTD/XXE rejection), VSS 1.0 Core cascade engine (`@import`, `@layer`, `@media`, `@supports`, `&` nesting, `--*` tokens, `var()`, `attr()`, `reset;`, inline `style` folding), RFC 9110 `ClientProfile`, VML §5 4-tier `LifecycleTemplateStore`, and thread-safe `LocalVMLMockHost`. |
+| **`pkg/fyrebridge`** | Go cgo bridge (`FYRE_WIRE_V1`) delegating VML 2.0 strict case-preserving XML parsing/serialization (with DTD/XXE rejection), VSS 1.0 Core cascade resolution (`@import`, `@layer`, `@media`, `@supports`, `&` nesting, `--*` tokens, `var()`, `attr()`, `reset;`, inline `style` folding), RFC 9110 `ClientProfile` negotiation, and `LocalVMLMockHost` to the shared Zig `crane-mock` static library (`libcrane_mock.a`), plus the VML §5 4-tier `LifecycleTemplateStore`. |
 | **`pkg/fyrebubbletea`** | Thread-safe O(1) DOM `Store`, `Engine` + `TabSession` runtime (history push/back/`popToRoot`, dialogs, lifecycle overlay), authentic Lip Gloss modifier parser/applier (`ParseStyleStatements`, `ApplyModifiers`), and Bubble Tea v2 / Lip Gloss v2 / Bubbles v2 compositor. |
 | **`pkg/showcase`** | Interactive **14-screen showcase** (`AppModel`, `ShowcaseController`, `Fixtures`, `VSSFixtures`) with adaptive wide/narrow shells and a live 3-tab Source Inspector (`VML`, `bubbletea.vss`, `tokens.vss`). |
 | **`cmd/fyre-bubbletea`** | CLI binary supporting interactive full-screen TUI mode and deterministic headless `--dump` rendering. |
@@ -126,3 +126,10 @@ output := fyrebubbletea.RenderSession(session, 100, 30, 0)
 - `r` — Reload current route / retry failed navigation
 - `[` / `]` — Previous / next showcase route
 - `q` / `Ctrl+C` — Quit
+
+## Specifications & Shared Engine
+
+- [VML Specification](https://github.com/fyre-project/vml-spec) (`text/bubbletea+vml`)
+- [VSS Specification](https://github.com/fyre-project/vss-spec) (`text/bubbletea+vss` & `text/vss`)
+- [Crane Mock Engine](https://github.com/fyre-project/crane-mock) (Shared Zig mock Crane engine)
+- [Fyre Client Specification](https://github.com/fyre-project/client-spec) (Fyre Client Specification & Skill)

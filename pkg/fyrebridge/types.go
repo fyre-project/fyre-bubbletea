@@ -1,10 +1,11 @@
-// Package fyrebridge implements the pure-Go VML 2.0 parser, VSS 1.0 Core
-// stylesheet cascade engine, RFC 9110 client profile negotiation, lifecycle
-// template cascade, and thread-safe mock engine host for Fyre Bubble Tea
-// clients (`text/bubbletea+vml`, `text/bubbletea+vss`).
+// Package fyrebridge bridges Fyre Bubble Tea clients (`text/bubbletea+vml`,
+// `text/bubbletea+vss`) to the shared Zig `crane-mock` engine (`libcrane_mock.a`)
+// via Go cgo and the `FYRE_WIRE_V1` binary protocol, providing VML 2.0 parsing
+// and serialization, VSS 1.0 Core cascade resolution, RFC 9110 client profile
+// negotiation, VML §5 lifecycle template cascading, and the thread-safe
+// `LocalVMLMockHost`.
 //
-// This package intentionally depends ONLY on the Go standard library and has
-// zero UI/TUI framework imports.
+// This package has zero third-party Go dependencies and no UI/TUI imports.
 package fyrebridge
 
 import (

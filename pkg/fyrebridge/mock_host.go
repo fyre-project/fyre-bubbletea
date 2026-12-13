@@ -4,7 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"sort"
+	"runtime"
+	"runtime/cgo"
 	"strings"
 	"sync"
 )
@@ -84,38 +85,11 @@ type failingRouteSpec struct {
 	message    string
 }
 
-type historyEntry struct {
-	url   string
-	vml   string
-	title string
-}
-
-type mockTabState struct {
-	opMu             sync.Mutex
-	nextRevision     uint64
-	nextNodeID       NodeID
-	root             *SubtreeNode
-	detached         map[NodeID]*SubtreeNode
-	focusedNodeID    NodeID
-	history          []historyEntry
-	historyIndex     int
-	currentURL       string
-	lastAcceptHeader string
-	vssActive        bool
-	compiledVSS      *VSSCompiledStylesheetSet
-	connectionState  ConnectionState
-}
-
-func newMockTabState() *mockTabState {
-	return &mockTabState{
-		nextRevision: 1,
-		nextNodeID:   1,
-		detached:     make(map[NodeID]*SubtreeNode),
-		historyIndex: -1,
-		connectionState: ConnectionState{
-			Kind: ConnectionDisconnected,
-		},
-	}
+type mockTabMeta struct {
+	detached        map[NodeID]*SubtreeNode
+	connectionState ConnectionState
+	rootURL         string
+	rootVML         string
 }
 
 type listenerEntry[T any] struct {
@@ -123,31 +97,64 @@ type listenerEntry[T any] struct {
 	fn T
 }
 
-// LocalVMLMockHost is a thread-safe, pure-Go VML 2.0 + VSS 1.0 Core host
-// supporting route dispatch, offline PWA caching, HTTP error simulation,
-// live atomic DOM mutations with incremental VSS recomputation, per-tab
-// history navigation, dialog bridging, and live client profile reactivity.
-type LocalVMLMockHost struct {
-	mu               sync.RWMutex
-	nextTabID        TabID
-	nextDialogID     uint64
-	nextListenerID   uint64
-	tabs             map[TabID]*mockTabState
-	routes           map[string]func(ClientProfile) string
-	failingRoutes    map[string]failingRouteSpec
-	pwaCachedRoutes  map[string]string
-	stylesheets      map[string]registeredStylesheet
-	cachedSheets     map[string]registeredStylesheet
-	failingSheets    map[string]failingRouteSpec
-	simulatedOffline bool
-	profile          ClientProfile
-	capabilities     *DialectCapabilities
-	supportsCache    *SupportsCache
-	vssEngine        *LocalVSSEngine
-	lifecycleStore   *LifecycleTemplateStore
+type queuedHostEventKind uint8
 
-	pendingDialogs  map[uint64]DialogRequest
-	dialogResponses map[uint64]DialogResponse
+const (
+	queuedEventCommit queuedHostEventKind = iota + 1
+	queuedEventNavigation
+	queuedEventNavFailure
+	queuedEventDialogRequest
+	queuedEventInput
+	queuedEventDialogResponse
+	queuedEventConsole
+)
+
+type queuedHostEvent struct {
+	kind       queuedHostEventKind
+	tabID      TabID
+	commit     RenderCommit
+	nav        NavigationEvent
+	navFailure wireNavigationFailure
+	dialogReq  DialogRequest
+	inputEv    InputEvent
+	dialogResp DialogResponse
+	diag       Diagnostic
+	hasDiag    bool
+}
+
+// mockHostCore owns the underlying Zig `crane_mock_host_t` and mutable Go metadata.
+// Splitting it from LocalVMLMockHost prevents cgo.Handle closures from pinning the
+// outer wrapper so runtime.SetFinalizer can release native resources automatically.
+type mockHostCore struct {
+	hostMu    sync.RWMutex
+	zigCallMu sync.Mutex
+
+	cHost       craneHostPtr
+	eventHandle cgo.Handle
+	closeOnce   sync.Once
+
+	mu                  sync.RWMutex
+	nextDialogID        uint64
+	nextListenerID      uint64
+	tabs                map[TabID]*mockTabMeta
+	routes              map[string]func(ClientProfile) string
+	staticRoutes        map[string]string
+	failingRoutes       map[string]failingRouteSpec
+	pwaCachedRoutes     map[string]string
+	pwaCacheInvalidated bool
+	onlineStylesheets   map[string]registeredStylesheet
+	cachedStylesheets   map[string]registeredStylesheet
+	failingStylesheets  map[string]failingRouteSpec
+	simulatedOffline    bool
+	profile             ClientProfile
+	capabilities        *DialectCapabilities
+	supportsCache       *SupportsCache
+	lifecycleStore      *LifecycleTemplateStore
+	pendingDialogs      map[uint64]DialogRequest
+	dialogResponses     map[uint64]DialogResponse
+	pendingEvents       []queuedHostEvent
+	lastDynamicRoute    string
+	hasLastDynamicVML   bool
 
 	commitListeners    []listenerEntry[func(RenderCommit)]
 	navListeners       []listenerEntry[func(NavigationEvent)]
@@ -157,170 +164,338 @@ type LocalVMLMockHost struct {
 	dialogResListeners []listenerEntry[func(DialogResponse)]
 }
 
-// NewLocalVMLMockHost constructs a ready-to-use LocalVMLMockHost with default
-// Bubble Tea client profile and built-in VML §5 lifecycle template store.
+// LocalVMLMockHost is a thread-safe VML 2.0 + VSS 1.0 Core host backed by the
+// shared Zig `crane-mock` engine (`libcrane_mock.a`) via cgo.
+type LocalVMLMockHost struct {
+	core *mockHostCore
+}
+
+// NewLocalVMLMockHost constructs a ready-to-use LocalVMLMockHost backed by the
+// shared Zig `crane-mock` engine with default Bubble Tea client profile and
+// built-in VML §5 lifecycle template store.
 func NewLocalVMLMockHost() *LocalVMLMockHost {
-	return &LocalVMLMockHost{
-		nextTabID:       1,
-		nextDialogID:    1,
-		nextListenerID:  1,
-		tabs:            make(map[TabID]*mockTabState),
-		routes:          make(map[string]func(ClientProfile) string),
-		failingRoutes:   make(map[string]failingRouteSpec),
-		pwaCachedRoutes: make(map[string]string),
-		stylesheets:     make(map[string]registeredStylesheet),
-		cachedSheets:    make(map[string]registeredStylesheet),
-		failingSheets:   make(map[string]failingRouteSpec),
-		profile:         DefaultClientProfile(),
-		supportsCache:   NewSupportsCache(),
-		vssEngine:       NewLocalVSSEngine(),
-		lifecycleStore:  NewLifecycleTemplateStore(""),
-		pendingDialogs:  make(map[uint64]DialogRequest),
-		dialogResponses: make(map[uint64]DialogResponse),
+	core := &mockHostCore{
+		nextDialogID:       1,
+		nextListenerID:     1,
+		tabs:               make(map[TabID]*mockTabMeta),
+		routes:             make(map[string]func(ClientProfile) string),
+		staticRoutes:       make(map[string]string),
+		failingRoutes:      make(map[string]failingRouteSpec),
+		pwaCachedRoutes:    make(map[string]string),
+		onlineStylesheets:  make(map[string]registeredStylesheet),
+		cachedStylesheets:  make(map[string]registeredStylesheet),
+		failingStylesheets: make(map[string]failingRouteSpec),
+		profile:            DefaultClientProfile(),
+		supportsCache:      NewSupportsCache(),
+		lifecycleStore:     NewLifecycleTemplateStore(""),
+		pendingDialogs:     make(map[uint64]DialogRequest),
+		dialogResponses:    make(map[uint64]DialogResponse),
 	}
+
+	cHost, evHandle := craneHostCreate(0, Dialect, core.onCraneEvent)
+	core.cHost = cHost
+	core.eventHandle = evHandle
+	if cHost != nil {
+		craneHostStart(cHost)
+		craneHostSetClientProfile(cHost, clientProfileToWire(core.profile))
+		craneHostSetInputHook(cHost, core.onCraneInput)
+		craneHostSetDialogHook(cHost, core.onCraneDialog)
+	}
+
+	h := &LocalVMLMockHost{core: core}
+	runtime.SetFinalizer(h, (*LocalVMLMockHost).Close)
+	return h
+}
+
+// Close shuts down and releases the underlying Zig `crane-mock` host and all
+// registered cgo callback handles. Close is safe to call multiple times.
+func (h *LocalVMLMockHost) Close() {
+	if h == nil || h.core == nil {
+		return
+	}
+	runtime.SetFinalizer(h, nil)
+	h.core.closeOnce.Do(func() {
+		h.core.hostMu.Lock()
+		ch, evHandle := h.core.cHost, h.core.eventHandle
+		h.core.cHost, h.core.eventHandle = nil, 0
+		if ch != nil {
+			craneHostShutdown(ch)
+			craneHostDestroy(ch)
+		}
+		if evHandle != 0 {
+			evHandle.Delete()
+		}
+		h.core.hostMu.Unlock()
+	})
 }
 
 // LifecycleTemplates returns the host's VML §5 4-tier lifecycle template store.
 func (h *LocalVMLMockHost) LifecycleTemplates() *LifecycleTemplateStore {
-	return h.lifecycleStore
+	defer runtime.KeepAlive(h)
+	h.core.mu.RLock()
+	defer h.core.mu.RUnlock()
+	return h.core.lifecycleStore
 }
 
 // SetLifecycleTemplateStore replaces the host's lifecycle template store.
 func (h *LocalVMLMockHost) SetLifecycleTemplateStore(store *LifecycleTemplateStore) {
+	defer runtime.KeepAlive(h)
 	if store == nil {
 		return
 	}
-	h.mu.Lock()
-	h.lifecycleStore = store
-	h.mu.Unlock()
+	h.core.mu.Lock()
+	h.core.lifecycleStore = store
+	h.core.mu.Unlock()
 }
 
 // MARK: - Route, Stylesheet & Offline Simulation Configuration
 
 // RegisterRoute registers a dynamic VML route handler invoked with the active ClientProfile.
 func (h *LocalVMLMockHost) RegisterRoute(path string, handler func(ClientProfile) string) {
+	defer runtime.KeepAlive(h)
 	if handler == nil {
 		return
 	}
-	h.mu.Lock()
-	h.routes[path] = handler
-	delete(h.failingRoutes, path)
-	h.mu.Unlock()
+	core := h.core
+	core.mu.Lock()
+	core.routes[path] = handler
+	delete(core.staticRoutes, path)
+	delete(core.failingRoutes, path)
+	core.mu.Unlock()
+
+	cb := func(rawURL, _ string, parsedProfileWire []byte) string {
+		prof := core.decodeOrCurrentProfile(parsedProfileWire)
+		vml := handler(prof)
+
+		core.mu.Lock()
+		core.lastDynamicRoute, core.hasLastDynamicVML = vml, true
+		offline := core.simulatedOffline
+		keys := candidateLookupKeys(rawURL)
+		if !offline {
+			for _, k := range keys {
+				core.pwaCachedRoutes[k] = vml
+			}
+		}
+		ch := core.cHost
+		core.mu.Unlock()
+
+		if !offline && ch != nil {
+			for _, k := range keys {
+				craneHostRegisterRoute(ch, k, vml, true)
+			}
+		}
+		return vml
+	}
+
+	core.withHost(func(ch craneHostPtr) {
+		craneHostRegisterDynamicRoute(ch, path, cb, false)
+	})
 }
 
 // RegisterStaticRoute registers static VML markup for path.
 func (h *LocalVMLMockHost) RegisterStaticRoute(path, vml string) {
-	h.RegisterRoute(path, func(ClientProfile) string { return vml })
+	defer runtime.KeepAlive(h)
+	core := h.core
+	core.mu.Lock()
+	core.staticRoutes[path] = vml
+	delete(core.routes, path)
+	delete(core.failingRoutes, path)
+	core.mu.Unlock()
+
+	core.withHost(func(ch craneHostPtr) {
+		craneHostRegisterRoute(ch, path, vml, false)
+	})
 }
 
 // RegisterFailingRoute configures path to deterministically fail with statusCode (e.g., 503, 404).
 func (h *LocalVMLMockHost) RegisterFailingRoute(path string, statusCode int, message string) {
+	defer runtime.KeepAlive(h)
 	if message == "" {
 		message = fmt.Sprintf("HTTP %d", statusCode)
 	}
-	h.mu.Lock()
-	delete(h.routes, path)
-	h.failingRoutes[path] = failingRouteSpec{statusCode: statusCode, message: message}
-	h.mu.Unlock()
+	core := h.core
+	core.mu.Lock()
+	delete(core.routes, path)
+	delete(core.staticRoutes, path)
+	core.failingRoutes[path] = failingRouteSpec{statusCode: statusCode, message: message}
+	core.mu.Unlock()
+
+	core.withHost(func(ch craneHostPtr) {
+		craneHostRegisterFailingRoute(ch, path, statusCode > 0, int32(statusCode), message, false)
+	})
 }
 
 // RegisterStylesheet registers an external VSS stylesheet served for path.
 func (h *LocalVMLMockHost) RegisterStylesheet(path, contentType, body string) {
+	defer runtime.KeepAlive(h)
 	if strings.TrimSpace(contentType) == "" {
 		contentType = VSSMediaType
 	}
-	h.mu.Lock()
-	h.stylesheets[path] = registeredStylesheet{contentType: contentType, body: body}
-	delete(h.failingSheets, path)
-	h.mu.Unlock()
+	core := h.core
+	core.mu.Lock()
+	core.onlineStylesheets[path] = registeredStylesheet{contentType: contentType, body: body}
+	delete(core.failingStylesheets, path)
+	core.mu.Unlock()
+
+	core.withHost(func(ch craneHostPtr) {
+		craneHostRegisterStylesheet(ch, path, contentType, body, false)
+	})
 }
 
 // RegisterCachedStylesheet registers an offline-available VSS stylesheet for path.
 func (h *LocalVMLMockHost) RegisterCachedStylesheet(path, contentType, body string) {
+	defer runtime.KeepAlive(h)
 	if strings.TrimSpace(contentType) == "" {
 		contentType = VSSMediaType
 	}
-	h.mu.Lock()
-	h.cachedSheets[path] = registeredStylesheet{contentType: contentType, body: body}
-	h.mu.Unlock()
+	core := h.core
+	core.mu.Lock()
+	core.cachedStylesheets[path] = registeredStylesheet{contentType: contentType, body: body}
+	core.mu.Unlock()
+
+	core.withHost(func(ch craneHostPtr) {
+		craneHostRegisterStylesheet(ch, path, contentType, body, true)
+	})
 }
 
 // RegisterFailingStylesheet configures an external stylesheet path to fail deterministically.
 func (h *LocalVMLMockHost) RegisterFailingStylesheet(path string, statusCode int, message string) {
-	h.mu.Lock()
-	delete(h.stylesheets, path)
-	h.failingSheets[path] = failingRouteSpec{statusCode: statusCode, message: message}
-	h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	core := h.core
+	core.mu.Lock()
+	delete(core.onlineStylesheets, path)
+	core.failingStylesheets[path] = failingRouteSpec{statusCode: statusCode, message: message}
+	core.mu.Unlock()
+
+	core.withHost(func(ch craneHostPtr) {
+		craneHostRegisterFailingStylesheet(ch, path, int32(statusCode), message)
+	})
 }
 
 // SetSimulatedOffline toggles simulated network offline mode.
 func (h *LocalVMLMockHost) SetSimulatedOffline(offline bool) {
-	h.mu.Lock()
-	h.simulatedOffline = offline
-	h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	h.core.mu.Lock()
+	h.core.simulatedOffline = offline
+	h.core.mu.Unlock()
+	h.core.withHost(func(ch craneHostPtr) { craneHostSetSimulatedOffline(ch, offline) })
 }
 
 // IsSimulatedOffline reports whether the host is currently simulating offline mode.
 func (h *LocalVMLMockHost) IsSimulatedOffline() bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.simulatedOffline
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	defer h.core.hostMu.RUnlock()
+	if h.core.cHost != nil {
+		return craneHostIsSimulatedOffline(h.core.cHost)
+	}
+	h.core.mu.RLock()
+	defer h.core.mu.RUnlock()
+	return h.core.simulatedOffline
 }
 
 // MarkCachedRoute explicitly populates the offline PWA route cache for path.
-//
-// If vml is provided, that VML string is cached directly. Otherwise, the
-// currently registered route handler for path is evaluated once using the active
-// ClientProfile and cached.
 func (h *LocalVMLMockHost) MarkCachedRoute(path string, vml ...string) {
+	defer runtime.KeepAlive(h)
+	core := h.core
+	body, found := "", false
+
 	if len(vml) > 0 {
-		h.mu.Lock()
-		for _, k := range candidateLookupKeys(path) {
-			h.pwaCachedRoutes[k] = vml[0]
+		body, found = vml[0], true
+	} else {
+		keys := candidateLookupKeys(path)
+		core.mu.RLock()
+		profile := core.profile
+		var handler func(ClientProfile) string
+		for _, k := range keys {
+			if fn, ok := core.routes[k]; ok {
+				handler = fn
+				break
+			}
+			if s, ok := core.staticRoutes[k]; ok {
+				body, found = s, true
+				break
+			}
 		}
-		h.mu.Unlock()
+		core.mu.RUnlock()
+		if !found && handler != nil {
+			body, found = handler(profile), true
+		}
+	}
+	if !found {
 		return
 	}
 
-	h.mu.RLock()
-	profile := h.profile
-	var handler func(ClientProfile) string
-	for _, k := range candidateLookupKeys(path) {
-		if fn, ok := h.routes[k]; ok {
-			handler = fn
-			break
-		}
+	keys := candidateLookupKeys(path)
+	core.mu.Lock()
+	for _, k := range keys {
+		core.pwaCachedRoutes[k] = body
 	}
-	h.mu.RUnlock()
+	core.mu.Unlock()
 
-	if handler == nil {
-		return
-	}
-	body := handler(profile)
-	h.mu.Lock()
-	for _, k := range candidateLookupKeys(path) {
-		h.pwaCachedRoutes[k] = body
-	}
-	h.mu.Unlock()
+	core.withHost(func(ch craneHostPtr) {
+		for _, k := range keys {
+			craneHostRegisterRoute(ch, k, body, true)
+		}
+	})
 }
 
 // ClearPWACache clears all cached offline routes and cached offline stylesheets.
 func (h *LocalVMLMockHost) ClearPWACache() {
-	h.mu.Lock()
-	h.pwaCachedRoutes = make(map[string]string)
-	h.cachedSheets = make(map[string]registeredStylesheet)
-	h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	core := h.core
+
+	core.mu.Lock()
+	cachedKeys := make([]string, 0, len(core.cachedStylesheets))
+	restoreOnline := make(map[string]registeredStylesheet)
+	restoreFailing := make(map[string]failingRouteSpec)
+	for k := range core.cachedStylesheets {
+		cachedKeys = append(cachedKeys, k)
+		if s, ok := core.onlineStylesheets[k]; ok {
+			restoreOnline[k] = s
+		}
+		if f, ok := core.failingStylesheets[k]; ok {
+			restoreFailing[k] = f
+		}
+	}
+	core.pwaCachedRoutes = make(map[string]string)
+	core.cachedStylesheets = make(map[string]registeredStylesheet)
+	core.pwaCacheInvalidated = true
+	core.mu.Unlock()
+
+	core.withHost(func(ch craneHostPtr) {
+		for _, k := range cachedKeys {
+			craneHostUnregisterStylesheet(ch, k)
+			if s, ok := restoreOnline[k]; ok {
+				craneHostRegisterStylesheet(ch, k, s.contentType, s.body, false)
+			}
+			if f, ok := restoreFailing[k]; ok {
+				craneHostRegisterFailingStylesheet(ch, k, int32(f.statusCode), f.message)
+			}
+		}
+	})
 }
 
 // MARK: - Tab Management
 
 // CreateTab creates a new tab and optionally navigates it to initialURL.
 func (h *LocalVMLMockHost) CreateTab(initialURL string) (TabID, error) {
-	h.mu.Lock()
-	id := h.nextTabID
-	h.nextTabID++
-	h.tabs[id] = newMockTabState()
-	h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	core := h.core
+	var id TabID
+	var ok bool
+	if _, alive := core.withZigCall(func(ch craneHostPtr) {
+		id, ok = craneHostCreateTab(ch, "")
+	}); !alive || !ok {
+		return 0, ErrTabNotFound
+	}
+
+	core.mu.Lock()
+	core.tabs[id] = &mockTabMeta{
+		detached:        make(map[NodeID]*SubtreeNode),
+		connectionState: ConnectionState{Kind: ConnectionDisconnected},
+	}
+	core.mu.Unlock()
 
 	if strings.TrimSpace(initialURL) != "" {
 		if err := h.Navigate(id, initialURL); err != nil {
@@ -332,13 +507,17 @@ func (h *LocalVMLMockHost) CreateTab(initialURL string) (TabID, error) {
 
 // CloseTab closes and removes tabID.
 func (h *LocalVMLMockHost) CloseTab(tabID TabID) error {
-	h.mu.Lock()
-	if _, ok := h.tabs[tabID]; !ok {
-		h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	core := h.core
+	core.mu.Lock()
+	if _, ok := core.tabs[tabID]; !ok {
+		core.mu.Unlock()
 		return ErrTabNotFound
 	}
-	delete(h.tabs, tabID)
-	h.mu.Unlock()
+	delete(core.tabs, tabID)
+	core.mu.Unlock()
+
+	core.withZigCall(func(ch craneHostPtr) { craneHostCloseTab(ch, tabID) })
 	return nil
 }
 
@@ -346,424 +525,167 @@ func (h *LocalVMLMockHost) CloseTab(tabID TabID) error {
 
 // Navigate navigates tabID to rawURL, pushing a new history entry on success.
 func (h *LocalVMLMockHost) Navigate(tabID TabID, rawURL string) error {
-	tab, err := h.lookupTab(tabID)
+	defer runtime.KeepAlive(h)
+	core := h.core
+	tab, err := core.lookupTab(tabID)
 	if err != nil {
 		return err
 	}
 
-	h.emitNavigation(NavigationEvent{
-		TabID: tabID,
-		Kind:  NavigationStarted,
-		URL:   rawURL,
-	})
-	h.setConnectionState(tabID, tab, ConnectionState{
-		Kind: ConnectionConnecting,
-		URL:  rawURL,
-	})
-
-	vml, navErr := h.fetchRoute(tabID, tab, rawURL)
-	if navErr != nil {
-		h.handleNavigationFailure(tabID, tab, navErr)
-		return navErr
+	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: rawURL})
+	core.setConnectionState(tabID, tab, ConnectionState{Kind: ConnectionConnecting, URL: rawURL})
+	if err := core.checkOfflineClearedMiss(tabID, tab, rawURL); err != nil {
+		return err
 	}
 
-	return h.commitDocument(tabID, tab, rawURL, vml, historyPush, PresentationPush)
+	events, ok := core.runNavigationCall(tabID, tab, rawURL, PresentationPush, true, func(ch craneHostPtr) {
+		craneHostNavigate(ch, tabID, rawURL)
+	})
+	if !ok {
+		return ErrTabNotFound
+	}
+	return core.dispatchNavigationEvents(tabID, tab, rawURL, events)
 }
 
 // LoadVML directly loads raw VML markup into tabID (pushing to history) without
 // going through route lookup.
 func (h *LocalVMLMockHost) LoadVML(tabID TabID, rawURL, vml string) error {
-	tab, err := h.lookupTab(tabID)
+	defer runtime.KeepAlive(h)
+	core := h.core
+	tab, err := core.lookupTab(tabID)
 	if err != nil {
 		return err
 	}
 	if rawURL == "" {
 		rawURL = "about:blank"
 	}
-	h.emitNavigation(NavigationEvent{
-		TabID: tabID,
-		Kind:  NavigationStarted,
-		URL:   rawURL,
+
+	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: rawURL})
+	events, ok := core.runNavigationCallWithVML(tabID, tab, rawURL, vml, PresentationPush, func(ch craneHostPtr) {
+		craneHostLoadVMLEx(ch, tabID, rawURL, vml, wirePresentationPush)
 	})
-	return h.commitDocument(tabID, tab, rawURL, vml, historyPush, PresentationPush)
+	if !ok {
+		return ErrTabNotFound
+	}
+	return core.dispatchNavigationEvents(tabID, tab, rawURL, events)
 }
 
 // GoBack navigates tabID backward one entry in its history stack.
 func (h *LocalVMLMockHost) GoBack(tabID TabID) error {
-	tab, err := h.lookupTab(tabID)
-	if err != nil {
-		return err
-	}
-	tab.opMu.Lock()
-	h.mu.RLock()
-	if tab.historyIndex <= 0 {
-		h.mu.RUnlock()
-		tab.opMu.Unlock()
-		return ErrCannotGoBack
-	}
-	targetIdx := tab.historyIndex - 1
-	entry := tab.history[targetIdx]
-	h.mu.RUnlock()
-	tab.opMu.Unlock()
-
-	h.emitNavigation(NavigationEvent{
-		TabID: tabID,
-		Kind:  NavigationStarted,
-		URL:   entry.url,
-	})
-	return h.commitDocumentAtIndex(tabID, tab, targetIdx, entry.url, entry.vml, PresentationReplace)
+	defer runtime.KeepAlive(h)
+	return h.traverseHistory(tabID, -1)
 }
 
 // GoForward navigates tabID forward one entry in its history stack.
 func (h *LocalVMLMockHost) GoForward(tabID TabID) error {
-	tab, err := h.lookupTab(tabID)
+	defer runtime.KeepAlive(h)
+	return h.traverseHistory(tabID, 1)
+}
+
+func (h *LocalVMLMockHost) traverseHistory(tabID TabID, delta int64) error {
+	core := h.core
+	tab, err := core.lookupTab(tabID)
 	if err != nil {
 		return err
 	}
-	tab.opMu.Lock()
-	h.mu.RLock()
-	if tab.historyIndex < 0 || tab.historyIndex+1 >= len(tab.history) {
-		h.mu.RUnlock()
-		tab.opMu.Unlock()
-		return ErrCannotGoForward
+	hist, ok := core.queryTabHistory(tabID)
+	if !ok {
+		return ErrTabNotFound
 	}
-	targetIdx := tab.historyIndex + 1
-	entry := tab.history[targetIdx]
-	h.mu.RUnlock()
-	tab.opMu.Unlock()
 
-	h.emitNavigation(NavigationEvent{
-		TabID: tabID,
-		Kind:  NavigationStarted,
-		URL:   entry.url,
+	var targetURL string
+	if delta < 0 {
+		if hist.CurrentIndex <= 0 {
+			return ErrCannotGoBack
+		}
+		targetURL = hist.URLs[hist.CurrentIndex-1]
+	} else {
+		if hist.CurrentIndex < 0 || int(hist.CurrentIndex)+1 >= len(hist.URLs) {
+			return ErrCannotGoForward
+		}
+		targetURL = hist.URLs[hist.CurrentIndex+1]
+	}
+
+	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: targetURL})
+	events, alive := core.runNavigationCallWithVML(tabID, tab, targetURL, "", PresentationReplace, func(ch craneHostPtr) {
+		craneHostGoHistory(ch, tabID, delta)
 	})
-	return h.commitDocumentAtIndex(tabID, tab, targetIdx, entry.url, entry.vml, PresentationReplace)
+	if !alive {
+		return ErrTabNotFound
+	}
+	return core.dispatchNavigationEvents(tabID, tab, targetURL, events)
 }
 
 // Reload reloads the active history entry of tabID in place.
 func (h *LocalVMLMockHost) Reload(tabID TabID) error {
-	tab, err := h.lookupTab(tabID)
+	defer runtime.KeepAlive(h)
+	core := h.core
+	tab, err := core.lookupTab(tabID)
 	if err != nil {
 		return err
 	}
-	h.mu.RLock()
-	if tab.historyIndex < 0 || tab.historyIndex >= len(tab.history) {
-		h.mu.RUnlock()
+	hist, ok := core.queryTabHistory(tabID)
+	if !ok {
+		return ErrTabNotFound
+	}
+	if hist.CurrentIndex < 0 || int(hist.CurrentIndex) >= len(hist.URLs) {
 		return ErrEmptyHistory
 	}
-	entry := tab.history[tab.historyIndex]
-	h.mu.RUnlock()
+	curURL := hist.URLs[hist.CurrentIndex]
 
-	h.emitNavigation(NavigationEvent{
-		TabID: tabID,
-		Kind:  NavigationStarted,
-		URL:   entry.url,
-	})
-	h.setConnectionState(tabID, tab, ConnectionState{
-		Kind: ConnectionConnecting,
-		URL:  entry.url,
-	})
-
-	vml, navErr := h.fetchRoute(tabID, tab, entry.url)
-	if navErr != nil {
-		// If the entry came from direct LoadVML (unregistered route while online),
-		// re-render the stored VML snapshot on reload.
-		if navErr.StatusCode == 404 && !navErr.IsOffline && entry.vml != "" && !h.hasExplicitFailingRoute(entry.url) {
-			vml = entry.vml
-		} else {
-			h.handleNavigationFailure(tabID, tab, navErr)
-			return navErr
-		}
+	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: curURL})
+	core.setConnectionState(tabID, tab, ConnectionState{Kind: ConnectionConnecting, URL: curURL})
+	if err := core.checkOfflineClearedMiss(tabID, tab, curURL); err != nil {
+		return err
 	}
-	return h.commitDocument(tabID, tab, entry.url, vml, historyReload, PresentationReplace)
+
+	events, alive := core.runNavigationCall(tabID, tab, curURL, PresentationReplace, false, func(ch craneHostPtr) {
+		craneHostReload(ch, tabID)
+	})
+	if !alive {
+		return ErrTabNotFound
+	}
+	return core.dispatchNavigationEvents(tabID, tab, curURL, events)
 }
 
 // PopToRoot pops tabID's navigation history back to entry 0, discarding all
 // forward entries above root, and re-commits the root document.
 func (h *LocalVMLMockHost) PopToRoot(tabID TabID) error {
-	tab, err := h.lookupTab(tabID)
+	defer runtime.KeepAlive(h)
+	core := h.core
+	tab, err := core.lookupTab(tabID)
 	if err != nil {
 		return err
 	}
-	h.mu.RLock()
-	if len(tab.history) == 0 {
-		h.mu.RUnlock()
+	hist, ok := core.queryTabHistory(tabID)
+	if !ok {
+		return ErrTabNotFound
+	}
+	if len(hist.URLs) == 0 {
 		return ErrEmptyHistory
 	}
-	rootEntry := tab.history[0]
-	h.mu.RUnlock()
 
-	h.emitNavigation(NavigationEvent{
+	rootURL := hist.URLs[0]
+	core.mu.RLock()
+	rootVML := tab.rootVML
+	core.mu.RUnlock()
+	if rootVML == "" {
+		rootVML = core.lookupStaticOrCachedVML(rootURL, false)
+	}
+
+	core.emitNavigation(NavigationEvent{
 		TabID:            tabID,
 		Kind:             NavigationStarted,
-		URL:              rootEntry.url,
+		URL:              rootURL,
 		PresentationHint: PresentationPopToRoot,
 	})
-	return h.commitDocument(tabID, tab, rootEntry.url, rootEntry.vml, historyPopToRoot, PresentationPopToRoot)
-}
-
-type historyCommitMode uint8
-
-const (
-	historyPush historyCommitMode = iota
-	historyReload
-	historyPopToRoot
-)
-
-func (h *LocalVMLMockHost) fetchRoute(tabID TabID, tab *mockTabState, rawURL string) (string, *HostNavigationError) {
-	h.mu.RLock()
-	offline := h.simulatedOffline
-	profile := h.profile
-	keys := candidateLookupKeys(rawURL)
-
-	var cachedVML string
-	hasCached := false
-	for _, k := range keys {
-		if v, ok := h.pwaCachedRoutes[k]; ok {
-			cachedVML = v
-			hasCached = true
-			break
-		}
-	}
-
-	var failSpec failingRouteSpec
-	hasFail := false
-	for _, k := range keys {
-		if f, ok := h.failingRoutes[k]; ok {
-			failSpec = f
-			hasFail = true
-			break
-		}
-	}
-
-	var handler func(ClientProfile) string
-	for _, k := range keys {
-		if fn, ok := h.routes[k]; ok {
-			handler = fn
-			break
-		}
-	}
-	h.mu.RUnlock()
-
-	acceptHeader := profile.AcceptHeader()
-	h.mu.Lock()
-	tab.lastAcceptHeader = acceptHeader
-	h.mu.Unlock()
-
-	if offline {
-		if hasCached {
-			return cachedVML, nil
-		}
-		return "", &HostNavigationError{
-			URL:       rawURL,
-			IsOffline: true,
-			Message:   "network offline and route not found in PWA cache",
-		}
-	}
-
-	if hasFail {
-		return "", &HostNavigationError{
-			URL:        rawURL,
-			StatusCode: failSpec.statusCode,
-			Message:    failSpec.message,
-		}
-	}
-
-	if handler == nil {
-		return "", &HostNavigationError{
-			URL:        rawURL,
-			StatusCode: 404,
-			Message:    fmt.Sprintf("no VML route registered for %s", rawURL),
-		}
-	}
-
-	// Execute route handler completely outside any lock.
-	vml := handler(profile)
-
-	// Automatic PWA cache-on-fetch!
-	h.mu.Lock()
-	for _, k := range keys {
-		h.pwaCachedRoutes[k] = vml
-	}
-	h.mu.Unlock()
-
-	return vml, nil
-}
-
-func (h *LocalVMLMockHost) hasExplicitFailingRoute(rawURL string) bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for _, k := range candidateLookupKeys(rawURL) {
-		if _, ok := h.failingRoutes[k]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *LocalVMLMockHost) handleNavigationFailure(tabID TabID, tab *mockTabState, navErr *HostNavigationError) {
-	h.emitNavigation(NavigationEvent{
-		TabID:      tabID,
-		Kind:       NavigationFailed,
-		URL:        navErr.URL,
-		StatusCode: navErr.StatusCode,
-		Error:      navErr.Message,
-		IsOffline:  navErr.IsOffline,
+	events, alive := core.runNavigationCallWithVML(tabID, tab, rootURL, rootVML, PresentationPopToRoot, func(ch craneHostPtr) {
+		craneHostLoadVMLEx(ch, tabID, rootURL, rootVML, wirePresentationPopToRoot)
 	})
-	if navErr.IsOffline {
-		h.setConnectionState(tabID, tab, ConnectionState{
-			Kind:      ConnectionDisconnected,
-			Reason:    navErr.Message,
-			URL:       navErr.URL,
-			IsOffline: true,
-		})
-	} else {
-		h.setConnectionState(tabID, tab, ConnectionState{
-			Kind:       ConnectionError,
-			Reason:     navErr.Message,
-			URL:        navErr.URL,
-			StatusCode: navErr.StatusCode,
-		})
+	if !alive {
+		return ErrTabNotFound
 	}
-}
-
-func (h *LocalVMLMockHost) commitDocument(
-	tabID TabID,
-	tab *mockTabState,
-	rawURL string,
-	vml string,
-	mode historyCommitMode,
-	hint PresentationHint,
-) error {
-	return h.commitDocumentInternal(tabID, tab, rawURL, vml, mode, -1, hint)
-}
-
-func (h *LocalVMLMockHost) commitDocumentAtIndex(
-	tabID TabID,
-	tab *mockTabState,
-	targetIdx int,
-	rawURL string,
-	vml string,
-	hint PresentationHint,
-) error {
-	return h.commitDocumentInternal(tabID, tab, rawURL, vml, historyReload, targetIdx, hint)
-}
-
-func (h *LocalVMLMockHost) commitDocumentInternal(
-	tabID TabID,
-	tab *mockTabState,
-	rawURL string,
-	vml string,
-	mode historyCommitMode,
-	traverseIdx int,
-	hint PresentationHint,
-) error {
-	tab.opMu.Lock()
-
-	h.mu.RLock()
-	startID := tab.nextNodeID
-	profile := h.profile
-	caps := h.capabilities
-	supportsCache := h.supportsCache
-	lifecycleStore := h.lifecycleStore
-	h.mu.RUnlock()
-
-	doc, parseErr := ParseVMLWithStartID(vml, startID)
-	if parseErr != nil {
-		tab.opMu.Unlock()
-		navErr := &HostNavigationError{
-			URL:     rawURL,
-			Message: parseErr.Error(),
-			Cause:   parseErr,
-		}
-		h.handleNavigationFailure(tabID, tab, navErr)
-		return navErr
-	}
-
-	if lifecycleStore != nil && len(doc.Head.Templates) > 0 {
-		lifecycleStore.IngestHead(rawURL, doc.Head)
-	}
-
-	compiled, loadDiags, hasVSS := h.compileDocumentStyles(doc.Root, rawURL, caps)
-	var allDiags []Diagnostic
-	allDiags = append(allDiags, loadDiags...)
-	if compiled != nil {
-		allDiags = append(allDiags, compiled.Diagnostics...)
-	}
-
-	var diff InternedStyleDiff
-	if hasVSS {
-		res := h.vssEngine.Resolve(doc.Root, compiled, profile, caps, supportsCache)
-		allDiags = append(allDiags, res.Diagnostics...)
-		AttachResolvedStyles(doc.Root, res.ByNodeID)
-		diff = BuildInternedStyleDiff(nil, res.ResolvedStyles)
-	}
-
-	h.mu.Lock()
-	tab.root = doc.Root
-	tab.detached = make(map[NodeID]*SubtreeNode)
-	tab.focusedNodeID = 0
-	tab.nextNodeID = doc.NextNodeID
-	tab.currentURL = rawURL
-	tab.vssActive = hasVSS
-	tab.compiledVSS = compiled
-
-	entry := historyEntry{url: rawURL, vml: vml, title: doc.Head.Title}
-	switch {
-	case traverseIdx >= 0 && traverseIdx < len(tab.history):
-		tab.historyIndex = traverseIdx
-	case mode == historyPush:
-		if tab.historyIndex+1 < len(tab.history) {
-			tab.history = tab.history[:tab.historyIndex+1]
-		}
-		tab.history = append(tab.history, entry)
-		tab.historyIndex = len(tab.history) - 1
-	case mode == historyReload:
-		if tab.historyIndex >= 0 && tab.historyIndex < len(tab.history) {
-			tab.history[tab.historyIndex] = entry
-		} else {
-			tab.history = append(tab.history, entry)
-			tab.historyIndex = len(tab.history) - 1
-		}
-	case mode == historyPopToRoot:
-		tab.history = []historyEntry{entry}
-		tab.historyIndex = 0
-	}
-
-	rev := tab.nextRevision
-	tab.nextRevision++
-
-	ops := make([]RenderOp, 0, 1+len(diff.Ops))
-	ops = append(ops, ReplaceRootOp{Root: doc.Root.Clone()})
-	ops = append(ops, diff.Ops...)
-
-	commit := RenderCommit{
-		TabID:       tabID,
-		Revision:    rev,
-		Ops:         ops,
-		StyleTable:  diff.StyleTable,
-		Diagnostics: allDiags,
-	}
-	navEvent := NavigationEvent{
-		TabID:            tabID,
-		Kind:             NavigationCommitted,
-		URL:              rawURL,
-		Title:            doc.Head.Title,
-		PresentationHint: hint,
-		EntryIndex:       tab.historyIndex,
-		CanGoBack:        tab.historyIndex > 0,
-		CanGoForward:     tab.historyIndex >= 0 && tab.historyIndex+1 < len(tab.history),
-	}
-	h.mu.Unlock()
-	tab.opMu.Unlock()
-
-	h.emitCommit(commit)
-	h.emitNavigation(navEvent)
-	h.setConnectionState(tabID, tab, ConnectionState{
-		Kind: ConnectionConnected,
-		URL:  rawURL,
-	})
-	return nil
+	return core.dispatchNavigationEvents(tabID, tab, rootURL, events)
 }
 
 // MARK: - Live Mutations & Atomic EmitOps
@@ -772,353 +694,65 @@ func (h *LocalVMLMockHost) commitDocumentInternal(
 // recomputes VSS styles when classes/attributes/structure/focus change, and
 // dispatches a single atomic RenderCommit to all registered commit listeners.
 func (h *LocalVMLMockHost) EmitOps(tabID TabID, ops []RenderOp) (RenderCommit, error) {
-	tab, err := h.lookupTab(tabID)
+	defer runtime.KeepAlive(h)
+	core := h.core
+	tab, err := core.lookupTab(tabID)
 	if err != nil {
 		return RenderCommit{}, err
 	}
 
-	tab.opMu.Lock()
+	var (
+		outWire        []byte
+		emitStatus     int
+		passthroughOps []RenderOp
+		pureDetached   bool
+		tabMissing     bool
+	)
+	events, alive := core.withZigCall(func(ch craneHostPtr) {
+		core.mu.RLock()
+		_, stillOpen := core.tabs[tabID]
+		hasDetached := len(tab.detached) > 0
+		core.mu.RUnlock()
+		if !stillOpen {
+			tabMissing = true
+			return
+		}
 
-	h.mu.Lock()
-	if _, stillOpen := h.tabs[tabID]; !stillOpen {
-		h.mu.Unlock()
-		tab.opMu.Unlock()
+		var shadowTree *SubtreeNode
+		if hasDetached || opsNeedTreeSnapshot(ops) {
+			shadowTree = core.queryTabTreeLocked(tabID)
+		}
+		var wireOps []wireRenderOp
+		wireOps, passthroughOps = core.translateGoOpsToWireLocked(tabID, tab, shadowTree, ops)
+		if len(wireOps) == 0 {
+			pureDetached = true
+			return
+		}
+		var st int32
+		raw, cStatus := craneHostEmitOps(ch, tabID, wireOps)
+		st = int32(cStatus)
+		outWire, emitStatus = raw, int(st)
+	})
+	if !alive || tabMissing || emitStatus != 0 {
 		return RenderCommit{}, ErrTabNotFound
 	}
-
-	prevStyles := collectResolvedStyleMap(tab.root)
-	needsStyleCheck := false
-	needsRecompile := false
-
-	for _, op := range ops {
-		touchedSheet, mutated := h.applySingleOpLocked(tab, op)
-		if mutated {
-			needsStyleCheck = true
-		}
-		if touchedSheet {
-			needsRecompile = true
-		}
+	if pureDetached {
+		commit := RenderCommit{TabID: tabID, Ops: passthroughOps}
+		core.emitCommit(commit)
+		return commit, nil
 	}
 
-	// Detect newly introduced inline style="..." attributes even if no stylesheet was active yet.
-	if !tab.vssActive && (needsRecompile || opsIntroduceInlineStyle(ops)) {
-		tab.vssActive = true
-	}
-
-	shouldRecompute := needsStyleCheck && (tab.vssActive || needsRecompile)
-	rootSnap := tab.root.Clone()
-	compiled := tab.compiledVSS
-	docURL := tab.currentURL
-	profile := h.profile
-	caps := h.capabilities
-	supportsCache := h.supportsCache
-	h.mu.Unlock()
-
-	var diff InternedStyleDiff
-	var diags []Diagnostic
-	var newCompiled *VSSCompiledStylesheetSet
-	var resolvedByID map[NodeID][]string
-
-	if shouldRecompute && rootSnap != nil {
-		if needsRecompile {
-			var loadDiags []Diagnostic
-			var active bool
-			newCompiled, loadDiags, active = h.compileDocumentStyles(rootSnap, docURL, caps)
-			diags = append(diags, loadDiags...)
-			if newCompiled != nil {
-				diags = append(diags, newCompiled.Diagnostics...)
-			}
-			compiled = newCompiled
-			_ = active
-		}
-		res := h.vssEngine.Resolve(rootSnap, compiled, profile, caps, supportsCache)
-		diags = append(diags, res.Diagnostics...)
-		diff = BuildInternedStyleDiff(prevStyles, res.ResolvedStyles)
-		resolvedByID = res.ByNodeID
-	}
-
-	h.mu.Lock()
-	if newCompiled != nil {
-		tab.compiledVSS = newCompiled
-	}
-	if resolvedByID != nil && tab.root != nil {
-		AttachResolvedStyles(tab.root, resolvedByID)
-	}
-	rev := tab.nextRevision
-	tab.nextRevision++
-
-	finalOps := make([]RenderOp, 0, len(ops)+len(diff.Ops))
-	finalOps = append(finalOps, ops...)
-	finalOps = append(finalOps, diff.Ops...)
-
-	commit := RenderCommit{
-		TabID:       tabID,
-		Revision:    rev,
-		Ops:         finalOps,
-		StyleTable:  diff.StyleTable,
-		Diagnostics: diags,
-	}
-	h.mu.Unlock()
-	tab.opMu.Unlock()
-
-	h.emitCommit(commit)
-	return commit, nil
-}
-
-func (h *LocalVMLMockHost) applySingleOpLocked(tab *mockTabState, op RenderOp) (touchedStylesheet bool, affectsStyles bool) {
-	switch o := op.(type) {
-	case ReplaceRootOp:
-		if o.Root == nil {
-			tab.root = nil
-		} else {
-			tab.root = o.Root.Clone()
-			advanceTabNextID(tab, tab.root)
-		}
-		tab.detached = make(map[NodeID]*SubtreeNode)
-		tab.focusedNodeID = 0
-		return subtreeContainsStylesheet(tab.root), true
-
-	case CreateNodeOp:
-		if o.Node != nil {
-			cloned := o.Node.Clone()
-			if cloned.ID == 0 {
-				cloned.ID = tab.nextNodeID
-				tab.nextNodeID++
-			} else {
-				advanceTabNextID(tab, cloned)
-			}
-			tab.detached[cloned.ID] = cloned
-		}
-		return false, false
-
-	case InsertChildOp:
-		if tab.root == nil {
-			return false, false
-		}
-		parent := tab.root.FindByID(o.ParentID)
-		if parent == nil {
-			return false, false
-		}
-		var child *SubtreeNode
-		if o.Node != nil {
-			child = o.Node.Clone()
-			if child.ID == 0 {
-				child.ID = tab.nextNodeID
-				tab.nextNodeID++
-			} else {
-				advanceTabNextID(tab, child)
-			}
-			// Detach if an existing node shares this ID.
-			if existing := tab.root.FindByID(child.ID); existing != nil {
-				if isDescendantOrSelf(existing, parent.ID) {
-					return false, false
-				}
-				detachNode(tab.root, child.ID)
-			}
-			delete(tab.detached, child.ID)
-		} else if o.ChildID != 0 {
-			if staged, ok := tab.detached[o.ChildID]; ok {
-				child = staged
-				delete(tab.detached, o.ChildID)
-			} else if existing := tab.root.FindByID(o.ChildID); existing != nil {
-				if isDescendantOrSelf(existing, parent.ID) {
-					return false, false
-				}
-				child = detachNode(tab.root, o.ChildID)
-			}
-		}
-		if child == nil {
-			return false, false
-		}
-
-		insertPos := len(parent.Children)
-		switch {
-		case o.BeforeID != 0:
-			for i, c := range parent.Children {
-				if c != nil && c.ID == o.BeforeID {
-					insertPos = i
-					break
-				}
-			}
-		case o.AfterID != 0:
-			for i, c := range parent.Children {
-				if c != nil && c.ID == o.AfterID {
-					insertPos = i + 1
-					break
-				}
-			}
-		case o.Index != nil:
-			idx := *o.Index
-			if idx < 0 {
-				idx = 0
-			}
-			if idx > len(parent.Children) {
-				idx = len(parent.Children)
-			}
-			insertPos = idx
-		}
-
-		parent.Children = append(parent.Children, nil)
-		copy(parent.Children[insertPos+1:], parent.Children[insertPos:])
-		parent.Children[insertPos] = child
-		return isStylesheetNode(parent) || subtreeContainsStylesheet(child), true
-
-	case RemoveNodeOp:
-		if tab.root == nil || o.NodeID == 0 {
-			return false, false
-		}
-		delete(tab.detached, o.NodeID)
-		if tab.root.ID == o.NodeID {
-			touched := subtreeContainsStylesheet(tab.root)
-			tab.root = nil
-			tab.focusedNodeID = 0
-			return touched, true
-		}
-		parent := findParentNode(tab.root, o.NodeID)
-		removed := detachNode(tab.root, o.NodeID)
-		if removed == nil {
-			return false, false
-		}
-		if tab.focusedNodeID != 0 && removed.FindByID(tab.focusedNodeID) != nil {
-			tab.focusedNodeID = 0
-		}
-		return isStylesheetNode(parent) || subtreeContainsStylesheet(removed), true
-
-	case SetAttributeOp:
-		n := findNodeOrDetached(tab, o.NodeID)
-		if n == nil {
-			return false, false
-		}
-		if n.Attributes == nil {
-			n.Attributes = make(map[string]string)
-		}
-		n.Attributes[o.Name] = o.Value
-		syncNodeDerivedState(n, o.Name, false)
-		return isStylesheetNode(n), true
-
-	case RemoveAttributeOp:
-		n := findNodeOrDetached(tab, o.NodeID)
-		if n == nil || n.Attributes == nil {
-			return false, false
-		}
-		delete(n.Attributes, o.Name)
-		syncNodeDerivedState(n, o.Name, true)
-		return isStylesheetNode(n), true
-
-	case SetTextOp:
-		n := findNodeOrDetached(tab, o.NodeID)
-		if n == nil {
-			return false, false
-		}
-		n.Text = o.Text
-		parent := findParentNode(tab.root, o.NodeID)
-		return isStylesheetNode(parent), isStylesheetNode(parent)
-
-	case SetControlStateOp:
-		n := findNodeOrDetached(tab, o.NodeID)
-		if n == nil {
-			return false, false
-		}
-		cp := o.State.Clone()
-		n.ControlState = &cp
-		if cp.Kind == ControlStateBool {
-			if cp.Bool {
-				n.InteractionStates = n.InteractionStates.With(InteractionChecked)
-			} else {
-				n.InteractionStates = n.InteractionStates.Without(InteractionChecked)
-			}
-		}
-		return false, true
-
-	case SetFocusOp:
-		if tab.root == nil {
-			return false, false
-		}
-		if tab.focusedNodeID != 0 && tab.focusedNodeID != o.NodeID {
-			if prev := tab.root.FindByID(tab.focusedNodeID); prev != nil {
-				prev.InteractionStates = prev.InteractionStates.Without(InteractionFocus)
-			}
-		}
-		if o.NodeID == 0 {
-			changed := tab.focusedNodeID != 0
-			tab.focusedNodeID = 0
-			return false, changed
-		}
-		target := tab.root.FindByID(o.NodeID)
-		if target == nil {
-			changed := tab.focusedNodeID != 0
-			tab.focusedNodeID = 0
-			return false, changed
-		}
-		changed := tab.focusedNodeID != o.NodeID || !target.InteractionStates.Has(InteractionFocus)
-		target.InteractionStates = target.InteractionStates.With(InteractionFocus)
-		tab.focusedNodeID = o.NodeID
-		return false, changed
-
-	case SetInteractionStatesOp:
-		n := findNodeOrDetached(tab, o.NodeID)
-		if n == nil {
-			return false, false
-		}
-		n.InteractionStates = o.States
-		if o.States.Has(InteractionFocus) {
-			tab.focusedNodeID = o.NodeID
-		} else if tab.focusedNodeID == o.NodeID {
-			tab.focusedNodeID = 0
-		}
-		return false, true
-
-	case ClearStylesOp:
-		n := findNodeOrDetached(tab, o.NodeID)
-		if n != nil {
-			n.ResolvedStyles = nil
-		}
-		return false, false
-
-	default:
-		return false, false
-	}
-}
-
-func syncNodeDerivedState(n *SubtreeNode, attrName string, removed bool) {
-	if attrName == "disabled" || attrName == "enabled" {
-		disabled := false
-		if v, ok := n.Attributes["disabled"]; ok && parseBoolAttr(v) {
-			disabled = true
-		}
-		if v, ok := n.Attributes["enabled"]; ok && !parseBoolAttr(v) {
-			disabled = true
-		}
-		if disabled {
-			n.InteractionStates = n.InteractionStates.With(InteractionDisabled)
-		} else {
-			n.InteractionStates = n.InteractionStates.Without(InteractionDisabled)
+	merged, hasMerged := mergeCommitEvents(tabID, events)
+	if !hasMerged && len(outWire) > 0 {
+		if wc, decErr := newWireDecoder(outWire).readRenderCommit(); decErr == nil {
+			merged, hasMerged = renderCommitFromWire(wc), true
 		}
 	}
-	if attrName == "checked" || attrName == "selected" || attrName == "isOn" {
-		checked := false
-		if !removed {
-			if v, ok := n.Attributes[attrName]; ok {
-				checked = parseBoolAttr(v)
-			}
-		} else {
-			if v, ok := n.Attributes["checked"]; ok {
-				checked = parseBoolAttr(v)
-			} else if v, ok := n.Attributes["selected"]; ok {
-				checked = parseBoolAttr(v)
-			} else if v, ok := n.Attributes["isOn"]; ok {
-				checked = parseBoolAttr(v)
-			}
-		}
-		if n.ControlState != nil && n.ControlState.Kind == ControlStateBool {
-			n.ControlState.Bool = checked
-		}
-		if checked {
-			n.InteractionStates = n.InteractionStates.With(InteractionChecked)
-		} else {
-			n.InteractionStates = n.InteractionStates.Without(InteractionChecked)
-		}
+	if !hasMerged {
+		merged = RenderCommit{TabID: tabID}
 	}
+	core.emitCommit(merged)
+	return merged, nil
 }
 
 // MARK: - Input, Dialog & Profile Reactivity
@@ -1126,51 +760,55 @@ func syncNodeDerivedState(n *SubtreeNode, attrName string, removed bool) {
 // DispatchInput handles a UI interaction event, reflecting focus, hover, and
 // control edits into the live DOM and notifying all registered OnInput listeners.
 func (h *LocalVMLMockHost) DispatchInput(tabID TabID, event InputEvent) error {
-	if _, err := h.lookupTab(tabID); err != nil {
+	defer runtime.KeepAlive(h)
+	core := h.core
+	if _, err := core.lookupTab(tabID); err != nil {
 		return err
 	}
 
 	switch ev := event.(type) {
-	case EditControlEvent:
-		if _, err := h.EmitOps(tabID, []RenderOp{SetControlStateOp{NodeID: ev.NodeID, State: ev.State}}); err != nil {
-			return err
-		}
 	case FocusChangedEvent:
 		if _, err := h.EmitOps(tabID, []RenderOp{SetFocusOp{NodeID: ev.NodeID}}); err != nil {
 			return err
 		}
 	case HoverEvent:
-		tab, err := h.lookupTab(tabID)
-		if err != nil {
-			return err
-		}
-		h.mu.RLock()
-		var next InteractionStates
-		var found bool
-		if tab.root != nil {
-			if n := tab.root.FindByID(ev.NodeID); n != nil {
-				found = true
+		if snap := h.NodeSnapshot(tabID); snap != nil {
+			if n := snap.FindByID(ev.NodeID); n != nil {
+				next := n.InteractionStates.Without(InteractionHover)
 				if ev.Hovering {
 					next = n.InteractionStates.With(InteractionHover)
-				} else {
-					next = n.InteractionStates.Without(InteractionHover)
 				}
-			}
-		}
-		h.mu.RUnlock()
-		if found {
-			if _, err := h.EmitOps(tabID, []RenderOp{SetInteractionStatesOp{NodeID: ev.NodeID, States: next}}); err != nil {
-				return err
+				if _, err := h.EmitOps(tabID, []RenderOp{SetInteractionStatesOp{NodeID: ev.NodeID, States: next}}); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
-	h.mu.RLock()
-	listeners := append([]listenerEntry[func(TabID, InputEvent)](nil), h.inputListeners...)
-	h.mu.RUnlock()
+	wev, ok := inputEventToWire(event)
+	if !ok {
+		core.emitInput(tabID, event)
+		return nil
+	}
+	events, alive := core.withZigCall(func(ch craneHostPtr) {
+		craneHostDispatchInput(ch, tabID, wev)
+	})
+	if !alive {
+		return ErrTabNotFound
+	}
 
-	for _, l := range listeners {
-		l.fn(tabID, event)
+	if merged, hasCommit := mergeCommitEvents(tabID, events); hasCommit {
+		core.emitCommit(merged)
+	}
+	dispatched := false
+	for _, ev := range events {
+		if ev.kind == queuedEventInput && ev.inputEv != nil {
+			dispatched = true
+			core.emitInput(ev.tabID, ev.inputEv)
+		}
+	}
+	if !dispatched {
+		core.emitInput(tabID, event)
 	}
 	return nil
 }
@@ -1178,20 +816,40 @@ func (h *LocalVMLMockHost) DispatchInput(tabID TabID, event InputEvent) error {
 // RequestDialog issues a modal dialog request for tabID and notifies all
 // OnDialogRequest listeners. Returns the assigned request ID.
 func (h *LocalVMLMockHost) RequestDialog(tabID TabID, req DialogRequest) uint64 {
-	h.mu.Lock()
+	defer runtime.KeepAlive(h)
+	core := h.core
+
+	core.mu.Lock()
 	if req.ID == 0 {
-		req.ID = h.nextDialogID
-		h.nextDialogID++
-	} else if req.ID >= h.nextDialogID {
-		h.nextDialogID = req.ID + 1
+		req.ID = core.nextDialogID
+		core.nextDialogID++
+	} else if req.ID >= core.nextDialogID {
+		core.nextDialogID = req.ID + 1
 	}
 	req.TabID = tabID
-	h.pendingDialogs[req.ID] = req
-	listeners := append([]listenerEntry[func(DialogRequest)](nil), h.dialogReqListeners...)
-	h.mu.Unlock()
+	core.pendingDialogs[req.ID] = req
+	core.mu.Unlock()
 
-	for _, l := range listeners {
-		l.fn(req)
+	wreq := wireDialogRequest{
+		ID:          req.ID,
+		TabID:       tabID,
+		Kind:        dialogKindToWire(req.Kind),
+		Message:     req.Message,
+		DefaultText: req.DefaultValue,
+	}
+	events, _ := core.withZigCall(func(ch craneHostPtr) { craneHostEmitDialog(ch, wreq) })
+
+	fired := false
+	for _, ev := range events {
+		if ev.kind == queuedEventDialogRequest {
+			fired = true
+			dlg := ev.dialogReq
+			dlg.Title = req.Title
+			core.emitDialogRequest(dlg)
+		}
+	}
+	if !fired {
+		core.emitDialogRequest(req)
 	}
 	return req.ID
 }
@@ -1199,27 +857,47 @@ func (h *LocalVMLMockHost) RequestDialog(tabID TabID, req DialogRequest) uint64 
 // RespondDialog resolves a pending DialogRequest and notifies all
 // OnDialogResponse listeners.
 func (h *LocalVMLMockHost) RespondDialog(resp DialogResponse) error {
-	h.mu.Lock()
-	if _, ok := h.pendingDialogs[resp.RequestID]; !ok {
-		h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	core := h.core
+
+	core.mu.Lock()
+	if _, ok := core.pendingDialogs[resp.RequestID]; !ok {
+		core.mu.Unlock()
 		return ErrDialogNotFound
 	}
-	delete(h.pendingDialogs, resp.RequestID)
-	h.dialogResponses[resp.RequestID] = resp
-	listeners := append([]listenerEntry[func(DialogResponse)](nil), h.dialogResListeners...)
-	h.mu.Unlock()
+	delete(core.pendingDialogs, resp.RequestID)
+	core.dialogResponses[resp.RequestID] = resp
+	core.mu.Unlock()
 
-	for _, l := range listeners {
-		l.fn(resp)
+	var textPtr *string
+	if resp.Value != "" {
+		v := resp.Value
+		textPtr = &v
+	}
+	wresp := wireDialogResponse{Accepted: resp.Accepted, Text: textPtr}
+	events, _ := core.withZigCall(func(ch craneHostPtr) {
+		craneHostRespondDialog(ch, resp.RequestID, wresp)
+	})
+
+	fired := false
+	for _, ev := range events {
+		if ev.kind == queuedEventDialogResponse {
+			fired = true
+			core.emitDialogResponse(ev.dialogResp)
+		}
+	}
+	if !fired {
+		core.emitDialogResponse(resp)
 	}
 	return nil
 }
 
 // DialogResponseFor returns the recorded response for requestID, if any.
 func (h *LocalVMLMockHost) DialogResponseFor(requestID uint64) (DialogResponse, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	r, ok := h.dialogResponses[requestID]
+	defer runtime.KeepAlive(h)
+	h.core.mu.RLock()
+	defer h.core.mu.RUnlock()
+	r, ok := h.core.dialogResponses[requestID]
 	return r, ok
 }
 
@@ -1227,22 +905,23 @@ func (h *LocalVMLMockHost) DialogResponseFor(requestID uint64) (DialogResponse, 
 // `@media` VSS rules across all open tabs, emitting minimal interned RenderCommits
 // for tabs whose resolved styles changed.
 func (h *LocalVMLMockHost) SyncClientProfile(profile ClientProfile) error {
+	defer runtime.KeepAlive(h)
 	if strings.TrimSpace(profile.Dialect) == "" {
 		profile.Dialect = Dialect
 	}
-	h.mu.Lock()
-	changed := h.profile != profile
-	h.profile = profile
+	core := h.core
+	core.mu.Lock()
+	changed := core.profile != profile
+	core.profile = profile
+	core.mu.Unlock()
 	if !changed {
-		h.mu.Unlock()
 		return nil
 	}
-	tabIDs := h.activeVSSTabIDsLocked(false)
-	h.mu.Unlock()
 
-	for _, tabID := range tabIDs {
-		h.recomputeTabStyles(tabID, false)
-	}
+	events, _ := core.withZigCall(func(ch craneHostPtr) {
+		craneHostSetClientProfile(ch, clientProfileToWire(profile))
+	})
+	core.dispatchReactiveCommits(events)
 	return nil
 }
 
@@ -1250,182 +929,102 @@ func (h *LocalVMLMockHost) SyncClientProfile(profile ClientProfile) error {
 // invalidates the `@supports` memoization cache, and re-evaluates VSS rules across
 // open tabs.
 func (h *LocalVMLMockHost) SetDialectCapabilities(caps *DialectCapabilities) error {
-	h.mu.Lock()
-	oldDialect := Dialect
-	if h.capabilities != nil && h.capabilities.Dialect != "" {
-		oldDialect = strings.ToLower(h.capabilities.Dialect)
-	}
-	newDialect := Dialect
-	if caps != nil && caps.Dialect != "" {
-		newDialect = strings.ToLower(caps.Dialect)
-	}
-	dialectChanged := oldDialect != newDialect
-	h.capabilities = caps
-	h.supportsCache = NewSupportsCache()
-	tabIDs := h.activeVSSTabIDsLocked(dialectChanged)
-	h.mu.Unlock()
+	defer runtime.KeepAlive(h)
+	core := h.core
 
-	for _, tabID := range tabIDs {
-		h.recomputeTabStyles(tabID, dialectChanged)
+	activeDialect := Dialect
+	if caps != nil && strings.TrimSpace(caps.Dialect) != "" {
+		activeDialect = strings.ToLower(strings.TrimSpace(caps.Dialect))
 	}
+
+	core.mu.Lock()
+	core.capabilities = caps
+	cache := NewSupportsCache()
+	core.supportsCache = cache
+	core.mu.Unlock()
+
+	wireCaps := caps.toWire(activeDialect)
+	probe := cache.wrapProbe(caps)
+	events, _ := core.withZigCall(func(ch craneHostPtr) {
+		craneHostSetDialectCapabilities(ch, wireCaps, probe)
+	})
+	core.dispatchReactiveCommits(events)
 	return nil
-}
-
-func (h *LocalVMLMockHost) activeVSSTabIDsLocked(includeAll bool) []TabID {
-	ids := make([]TabID, 0, len(h.tabs))
-	for id, tab := range h.tabs {
-		if includeAll || tab.vssActive {
-			ids = append(ids, id)
-		}
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids
-}
-
-func (h *LocalVMLMockHost) recomputeTabStyles(tabID TabID, forceRecompile bool) {
-	tab, err := h.lookupTab(tabID)
-	if err != nil {
-		return
-	}
-	tab.opMu.Lock()
-
-	h.mu.RLock()
-	if tab.root == nil {
-		h.mu.RUnlock()
-		tab.opMu.Unlock()
-		return
-	}
-	rootSnap := tab.root.Clone()
-	prevStyles := collectResolvedStyleMap(tab.root)
-	compiled := tab.compiledVSS
-	docURL := tab.currentURL
-	profile := h.profile
-	caps := h.capabilities
-	supportsCache := h.supportsCache
-	h.mu.RUnlock()
-
-	var diags []Diagnostic
-	var newCompiled *VSSCompiledStylesheetSet
-	if forceRecompile {
-		var loadDiags []Diagnostic
-		newCompiled, loadDiags, _ = h.compileDocumentStyles(rootSnap, docURL, caps)
-		diags = append(diags, loadDiags...)
-		if newCompiled != nil {
-			diags = append(diags, newCompiled.Diagnostics...)
-		}
-		compiled = newCompiled
-	}
-
-	res := h.vssEngine.Resolve(rootSnap, compiled, profile, caps, supportsCache)
-	diags = append(diags, res.Diagnostics...)
-	diff := BuildInternedStyleDiff(prevStyles, res.ResolvedStyles)
-
-	if len(diff.Ops) == 0 {
-		h.mu.Lock()
-		if newCompiled != nil {
-			tab.compiledVSS = newCompiled
-		}
-		h.mu.Unlock()
-		tab.opMu.Unlock()
-		return
-	}
-
-	h.mu.Lock()
-	if newCompiled != nil {
-		tab.compiledVSS = newCompiled
-	}
-	if tab.root != nil {
-		AttachResolvedStyles(tab.root, res.ByNodeID)
-	}
-	rev := tab.nextRevision
-	tab.nextRevision++
-	commit := RenderCommit{
-		TabID:       tabID,
-		Revision:    rev,
-		Ops:         diff.Ops,
-		StyleTable:  diff.StyleTable,
-		Diagnostics: diags,
-	}
-	h.mu.Unlock()
-	tab.opMu.Unlock()
-
-	h.emitCommit(commit)
 }
 
 // MARK: - Snapshots & Inspection Helpers
 
 // NodeSnapshot returns an independent deep copy of tabID's live DOM tree.
 func (h *LocalVMLMockHost) NodeSnapshot(tabID TabID) *SubtreeNode {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
-	if !ok || tab.root == nil {
-		return nil
-	}
-	return tab.root.Clone()
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	defer h.core.hostMu.RUnlock()
+	return h.core.queryTabTreeLocked(tabID)
 }
 
 // CurrentURL returns the current URL loaded in tabID.
 func (h *LocalVMLMockHost) CurrentURL(tabID TabID) string {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
-	if !ok {
+	defer runtime.KeepAlive(h)
+	hist, ok := h.core.queryTabHistory(tabID)
+	if !ok || hist.CurrentIndex < 0 || int(hist.CurrentIndex) >= len(hist.URLs) {
 		return ""
 	}
-	return tab.currentURL
+	return hist.URLs[hist.CurrentIndex]
 }
 
 // CanGoBack reports whether tabID can navigate backward in history.
 func (h *LocalVMLMockHost) CanGoBack(tabID TabID) bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
-	return ok && tab.historyIndex > 0
+	defer runtime.KeepAlive(h)
+	hist, ok := h.core.queryTabHistory(tabID)
+	return ok && hist.CurrentIndex > 0
 }
 
 // CanGoForward reports whether tabID can navigate forward in history.
 func (h *LocalVMLMockHost) CanGoForward(tabID TabID) bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
-	return ok && tab.historyIndex >= 0 && tab.historyIndex+1 < len(tab.history)
+	defer runtime.KeepAlive(h)
+	hist, ok := h.core.queryTabHistory(tabID)
+	return ok && hist.CurrentIndex >= 0 && int(hist.CurrentIndex)+1 < len(hist.URLs)
 }
 
 // HistoryLength returns the number of entries in tabID's history stack.
 func (h *LocalVMLMockHost) HistoryLength(tabID TabID) int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
+	defer runtime.KeepAlive(h)
+	hist, ok := h.core.queryTabHistory(tabID)
 	if !ok {
 		return 0
 	}
-	return len(tab.history)
+	return len(hist.URLs)
 }
 
 // LastAcceptHeader returns the exact RFC 9110 Accept header sent on tabID's last route fetch.
 func (h *LocalVMLMockHost) LastAcceptHeader(tabID TabID) string {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
-	if !ok {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	defer h.core.hostMu.RUnlock()
+	if h.core.cHost == nil {
 		return ""
 	}
-	return tab.lastAcceptHeader
+	raw, st := craneHostQuery(h.core.cHost, craneQueryLastAcceptHeader, tabID)
+	if st != 0 || len(raw) == 0 {
+		return ""
+	}
+	return string(raw)
 }
 
 // ClientProfile returns the host's current ClientProfile.
 func (h *LocalVMLMockHost) ClientProfile() ClientProfile {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.profile
+	defer runtime.KeepAlive(h)
+	h.core.mu.RLock()
+	defer h.core.mu.RUnlock()
+	return h.core.profile
 }
 
 // ConnectionStateFor returns tabID's current ConnectionState.
 func (h *LocalVMLMockHost) ConnectionStateFor(tabID TabID) (ConnectionState, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	tab, ok := h.tabs[tabID]
+	defer runtime.KeepAlive(h)
+	h.core.mu.RLock()
+	defer h.core.mu.RUnlock()
+	tab, ok := h.core.tabs[tabID]
 	if !ok {
 		return ConnectionState{}, false
 	}
@@ -1434,148 +1033,338 @@ func (h *LocalVMLMockHost) ConnectionStateFor(tabID TabID) (ConnectionState, boo
 
 // MARK: - Event Subscriptions
 
+func addListener[T any](mu *sync.RWMutex, nextID *uint64, list *[]listenerEntry[T], fn T) func() {
+	mu.Lock()
+	id := *nextID
+	*nextID++
+	*list = append(*list, listenerEntry[T]{id: id, fn: fn})
+	mu.Unlock()
+	return func() {
+		mu.Lock()
+		for i := range *list {
+			if (*list)[i].id == id {
+				*list = append((*list)[:i], (*list)[i+1:]...)
+				break
+			}
+		}
+		mu.Unlock()
+	}
+}
+
+func snapshotListeners[T any](mu *sync.RWMutex, list []listenerEntry[T]) []listenerEntry[T] {
+	mu.RLock()
+	cp := append([]listenerEntry[T](nil), list...)
+	mu.RUnlock()
+	return cp
+}
+
 // OnCommit registers a listener invoked whenever a RenderCommit is emitted.
 func (h *LocalVMLMockHost) OnCommit(fn func(RenderCommit)) func() {
-	h.mu.Lock()
-	id := h.nextListenerID
-	h.nextListenerID++
-	h.commitListeners = append(h.commitListeners, listenerEntry[func(RenderCommit)]{id: id, fn: fn})
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.commitListeners = removeListener(h.commitListeners, id)
-		h.mu.Unlock()
-	}
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.commitListeners, fn)
 }
 
 // OnNavigation registers a listener invoked on navigation lifecycle transitions.
 func (h *LocalVMLMockHost) OnNavigation(fn func(NavigationEvent)) func() {
-	h.mu.Lock()
-	id := h.nextListenerID
-	h.nextListenerID++
-	h.navListeners = append(h.navListeners, listenerEntry[func(NavigationEvent)]{id: id, fn: fn})
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.navListeners = removeListener(h.navListeners, id)
-		h.mu.Unlock()
-	}
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.navListeners, fn)
 }
 
 // OnConnectionState registers a listener invoked on connection state changes.
 func (h *LocalVMLMockHost) OnConnectionState(fn func(TabID, ConnectionState)) func() {
-	h.mu.Lock()
-	id := h.nextListenerID
-	h.nextListenerID++
-	h.connListeners = append(h.connListeners, listenerEntry[func(TabID, ConnectionState)]{id: id, fn: fn})
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.connListeners = removeListener(h.connListeners, id)
-		h.mu.Unlock()
-	}
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.connListeners, fn)
 }
 
 // OnDialogRequest registers a listener invoked when a modal dialog is requested.
 func (h *LocalVMLMockHost) OnDialogRequest(fn func(DialogRequest)) func() {
-	h.mu.Lock()
-	id := h.nextListenerID
-	h.nextListenerID++
-	h.dialogReqListeners = append(h.dialogReqListeners, listenerEntry[func(DialogRequest)]{id: id, fn: fn})
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.dialogReqListeners = removeListener(h.dialogReqListeners, id)
-		h.mu.Unlock()
-	}
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.dialogReqListeners, fn)
 }
 
 // OnInput registers a listener invoked when UI input events are dispatched.
 func (h *LocalVMLMockHost) OnInput(fn func(TabID, InputEvent)) func() {
-	h.mu.Lock()
-	id := h.nextListenerID
-	h.nextListenerID++
-	h.inputListeners = append(h.inputListeners, listenerEntry[func(TabID, InputEvent)]{id: id, fn: fn})
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.inputListeners = removeListener(h.inputListeners, id)
-		h.mu.Unlock()
-	}
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.inputListeners, fn)
 }
 
 // OnDialogResponse registers a listener invoked when a dialog response arrives.
 func (h *LocalVMLMockHost) OnDialogResponse(fn func(DialogResponse)) func() {
-	h.mu.Lock()
-	id := h.nextListenerID
-	h.nextListenerID++
-	h.dialogResListeners = append(h.dialogResListeners, listenerEntry[func(DialogResponse)]{id: id, fn: fn})
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.dialogResListeners = removeListener(h.dialogResListeners, id)
-		h.mu.Unlock()
-	}
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.dialogResListeners, fn)
 }
 
-func removeListener[T any](list []listenerEntry[T], id uint64) []listenerEntry[T] {
-	for i := range list {
-		if list[i].id == id {
-			return append(list[:i], list[i+1:]...)
+// MARK: - Core Locking, Callbacks & Dispatch
+
+func (c *mockHostCore) withHost(fn func(ch craneHostPtr)) {
+	c.hostMu.RLock()
+	if c.cHost != nil {
+		fn(c.cHost)
+	}
+	c.hostMu.RUnlock()
+}
+
+func (c *mockHostCore) withZigCall(fn func(ch craneHostPtr)) ([]queuedHostEvent, bool) {
+	c.hostMu.RLock()
+	if c.cHost == nil {
+		c.hostMu.RUnlock()
+		return nil, false
+	}
+	c.zigCallMu.Lock()
+	c.mu.Lock()
+	c.pendingEvents = c.pendingEvents[:0]
+	c.lastDynamicRoute, c.hasLastDynamicVML = "", false
+	c.mu.Unlock()
+
+	fn(c.cHost)
+
+	c.mu.Lock()
+	events := append([]queuedHostEvent(nil), c.pendingEvents...)
+	c.pendingEvents = c.pendingEvents[:0]
+	c.mu.Unlock()
+
+	c.zigCallMu.Unlock()
+	c.hostMu.RUnlock()
+	return events, true
+}
+
+func (c *mockHostCore) runNavigationCall(
+	tabID TabID,
+	tab *mockTabMeta,
+	rawURL string,
+	hint PresentationHint,
+	autoCacheStatic bool,
+	fn func(ch craneHostPtr),
+) ([]queuedHostEvent, bool) {
+	var events []queuedHostEvent
+	c.hostMu.RLock()
+	if c.cHost == nil {
+		c.hostMu.RUnlock()
+		return nil, false
+	}
+	c.zigCallMu.Lock()
+	c.mu.Lock()
+	c.pendingEvents = c.pendingEvents[:0]
+	c.lastDynamicRoute, c.hasLastDynamicVML = "", false
+	c.mu.Unlock()
+
+	fn(c.cHost)
+
+	c.mu.Lock()
+	events = append([]queuedHostEvent(nil), c.pendingEvents...)
+	c.pendingEvents = c.pendingEvents[:0]
+	dynVML, hadDyn := c.lastDynamicRoute, c.hasLastDynamicVML
+	c.lastDynamicRoute, c.hasLastDynamicVML = "", false
+	c.mu.Unlock()
+
+	hist, hasHist := c.queryTabHistoryLocked(tabID)
+	offlineNow := craneHostIsSimulatedOffline(c.cHost)
+
+	vmlUsed := dynVML
+	if !hadDyn {
+		vmlUsed = c.lookupStaticOrCachedVML(rawURL, offlineNow)
+	}
+	if autoCacheStatic && !offlineNow && !hadDyn && vmlUsed != "" && !eventsHaveFailure(events) {
+		keys := candidateLookupKeys(rawURL)
+		c.mu.Lock()
+		for _, k := range keys {
+			c.pwaCachedRoutes[k] = vmlUsed
+		}
+		c.mu.Unlock()
+		for _, k := range keys {
+			craneHostRegisterRoute(c.cHost, k, vmlUsed, true)
 		}
 	}
-	return list
+	c.postProcessNavigationEventsLocked(tab, rawURL, vmlUsed, offlineNow, hint, hist, hasHist, events)
+
+	c.zigCallMu.Unlock()
+	c.hostMu.RUnlock()
+	return events, true
 }
 
-func (h *LocalVMLMockHost) emitCommit(c RenderCommit) {
-	h.mu.RLock()
-	listeners := append([]listenerEntry[func(RenderCommit)](nil), h.commitListeners...)
-	h.mu.RUnlock()
-	for _, l := range listeners {
-		l.fn(c)
+func (c *mockHostCore) runNavigationCallWithVML(
+	tabID TabID,
+	tab *mockTabMeta,
+	rawURL string,
+	vml string,
+	hint PresentationHint,
+	fn func(ch craneHostPtr),
+) ([]queuedHostEvent, bool) {
+	var events []queuedHostEvent
+	c.hostMu.RLock()
+	if c.cHost == nil {
+		c.hostMu.RUnlock()
+		return nil, false
+	}
+	c.zigCallMu.Lock()
+	c.mu.Lock()
+	c.pendingEvents = c.pendingEvents[:0]
+	c.mu.Unlock()
+
+	fn(c.cHost)
+
+	c.mu.Lock()
+	events = append([]queuedHostEvent(nil), c.pendingEvents...)
+	c.pendingEvents = c.pendingEvents[:0]
+	c.mu.Unlock()
+
+	hist, hasHist := c.queryTabHistoryLocked(tabID)
+	offlineNow := craneHostIsSimulatedOffline(c.cHost)
+	c.postProcessNavigationEventsLocked(tab, rawURL, vml, offlineNow, hint, hist, hasHist, events)
+
+	c.zigCallMu.Unlock()
+	c.hostMu.RUnlock()
+	return events, true
+}
+
+func (c *mockHostCore) decodeOrCurrentProfile(wireBytes []byte) ClientProfile {
+	if len(wireBytes) > 0 {
+		if wp, err := newWireDecoder(wireBytes).readClientProfile(); err == nil {
+			return clientProfileFromWire(wp)
+		}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.profile
+}
+
+func (c *mockHostCore) onCraneEvent(kind uint32, tabID TabID, payload []byte) {
+	switch kind {
+	case craneEventRenderCommit:
+		if wc, err := newWireDecoder(payload).readRenderCommit(); err == nil {
+			commit := renderCommitFromWire(wc)
+			c.appendEvent(queuedHostEvent{kind: queuedEventCommit, tabID: commit.TabID, commit: commit})
+		}
+	case craneEventNavigation:
+		if wn, err := newWireDecoder(payload).readNavigationEvent(); err == nil {
+			ev := navigationEventFromWire(wn)
+			c.appendEvent(queuedHostEvent{kind: queuedEventNavigation, tabID: ev.TabID, nav: ev})
+		}
+	case craneEventNavigationFailure:
+		if wf, err := newWireDecoder(payload).readNavigationFailure(); err == nil {
+			if wf.TabID == 0 {
+				wf.TabID = tabID
+			}
+			c.appendEvent(queuedHostEvent{kind: queuedEventNavFailure, tabID: wf.TabID, navFailure: wf})
+		}
+	case craneEventDialogRequest:
+		if wd, err := newWireDecoder(payload).readDialogRequest(); err == nil {
+			c.appendEvent(queuedHostEvent{kind: queuedEventDialogRequest, tabID: wd.TabID, dialogReq: dialogRequestFromWire(wd)})
+		}
+	case craneEventConsole:
+		if wc, err := newWireDecoder(payload).readConsoleEvent(); err == nil && (wc.Level == wireConsoleWarning || wc.Level == wireConsoleError) {
+			sev := uint8(0)
+			if wc.Level == wireConsoleError {
+				sev = 1
+			}
+			c.appendEvent(queuedHostEvent{kind: queuedEventConsole, diag: classifySingleVSSDiagnostic(sev, wc.Message), hasDiag: true})
+		}
 	}
 }
 
-func (h *LocalVMLMockHost) emitNavigation(ev NavigationEvent) {
-	h.mu.RLock()
-	listeners := append([]listenerEntry[func(NavigationEvent)](nil), h.navListeners...)
-	h.mu.RUnlock()
-	for _, l := range listeners {
-		l.fn(ev)
+func (c *mockHostCore) onCraneInput(tabID TabID, inputWire []byte) {
+	if wev, err := newWireDecoder(inputWire).readInputEvent(); err == nil {
+		if ev, ok := inputEventFromWire(wev); ok {
+			c.appendEvent(queuedHostEvent{kind: queuedEventInput, tabID: tabID, inputEv: ev})
+		}
 	}
 }
 
-func (h *LocalVMLMockHost) setConnectionState(tabID TabID, tab *mockTabState, state ConnectionState) {
-	h.mu.Lock()
-	tab.connectionState = state
-	listeners := append([]listenerEntry[func(TabID, ConnectionState)](nil), h.connListeners...)
-	h.mu.Unlock()
-	for _, l := range listeners {
-		l.fn(tabID, state)
+func (c *mockHostCore) onCraneDialog(requestID uint64, responseWire []byte) {
+	if wr, err := newWireDecoder(responseWire).readDialogResponse(); err == nil {
+		val := ""
+		if wr.Text != nil {
+			val = *wr.Text
+		}
+		c.appendEvent(queuedHostEvent{
+			kind:       queuedEventDialogResponse,
+			dialogResp: DialogResponse{RequestID: requestID, Accepted: wr.Accepted, Value: val},
+		})
 	}
 }
 
-// MARK: - Stylesheet Loading & Compilation Helpers
+func (c *mockHostCore) appendEvent(ev queuedHostEvent) {
+	c.mu.Lock()
+	c.pendingEvents = append(c.pendingEvents, ev)
+	c.mu.Unlock()
+}
 
-func (h *LocalVMLMockHost) compileDocumentStyles(
-	root *SubtreeNode,
-	docURL string,
-	caps *DialectCapabilities,
-) (*VSSCompiledStylesheetSet, []Diagnostic, bool) {
-	if root == nil {
-		return nil, nil, false
-	}
+func (c *mockHostCore) postProcessNavigationEventsLocked(
+	tab *mockTabMeta,
+	docURL, vmlUsed string,
+	offline bool,
+	hint PresentationHint,
+	hist wireTabHistory,
+	hasHist bool,
+	events []queuedHostEvent,
+) {
+	c.mu.RLock()
 	activeDialect := Dialect
-	if caps != nil && strings.TrimSpace(caps.Dialect) != "" {
-		activeDialect = strings.ToLower(strings.TrimSpace(caps.Dialect))
+	if c.capabilities != nil && strings.TrimSpace(c.capabilities.Dialect) != "" {
+		activeDialect = strings.ToLower(strings.TrimSpace(c.capabilities.Dialect))
 	}
+	lifecycleStore := c.lifecycleStore
+	c.mu.RUnlock()
 
-	var sources []VSSStylesheetSource
+	var pendingDiags []Diagnostic
+	for i := range events {
+		switch events[i].kind {
+		case queuedEventConsole:
+			if events[i].hasDiag {
+				pendingDiags = append(pendingDiags, events[i].diag)
+			}
+		case queuedEventCommit:
+			if len(pendingDiags) > 0 {
+				events[i].commit.Diagnostics = append(events[i].commit.Diagnostics, pendingDiags...)
+				pendingDiags = nil
+			}
+			for _, op := range events[i].commit.Ops {
+				rr, ok := op.(ReplaceRootOp)
+				if !ok || rr.Root == nil {
+					continue
+				}
+				c.mu.Lock()
+				tab.detached = make(map[NodeID]*SubtreeNode)
+				if hasHist && (hist.CurrentIndex == 0 || len(hist.URLs) == 1) && (tab.rootURL == "" || hint == PresentationPopToRoot || len(hist.URLs) == 1) {
+					tab.rootURL = docURL
+					if vmlUsed != "" {
+						tab.rootVML = vmlUsed
+					}
+				}
+				c.mu.Unlock()
+
+				if lifecycleStore != nil && rr.Root.Kind == NodeKindElement && rr.Root.Tag == "vml" {
+					for _, child := range rr.Root.Children {
+						if child != nil && child.Kind == NodeKindElement && child.Tag == "head" {
+							var syntheticID NodeID = 1
+							head := extractHeadMetadata(child, func() NodeID { id := syntheticID; syntheticID++; return id })
+							if len(head.Templates) > 0 {
+								lifecycleStore.IngestHead(docURL, head)
+							}
+							break
+						}
+					}
+				}
+				if extra := c.inspectDocumentLinksLocked(rr.Root, docURL, activeDialect, offline); len(extra) > 0 {
+					events[i].commit.Diagnostics = append(events[i].commit.Diagnostics, extra...)
+				}
+			}
+		case queuedEventNavigation:
+			events[i].nav.PresentationHint = hint
+			if hasHist {
+				events[i].nav.EntryIndex = int(hist.CurrentIndex)
+				events[i].nav.CanGoBack = hist.CurrentIndex > 0
+				events[i].nav.CanGoForward = hist.CurrentIndex >= 0 && int(hist.CurrentIndex)+1 < len(hist.URLs)
+			}
+		}
+	}
+}
+
+func (c *mockHostCore) inspectDocumentLinksLocked(root *SubtreeNode, docURL, activeDialect string, offline bool) []Diagnostic {
+	if root == nil {
+		return nil
+	}
 	var diags []Diagnostic
-	hasAnyStyle := false
-
-	// Iterative pre-order walk collecting `<link rel="stylesheet">`, `<style>`,
-	// and noting whether any element carries inline `style="..."`.
 	stack := []*SubtreeNode{root}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
@@ -1585,35 +1374,17 @@ func (h *LocalVMLMockHost) compileDocumentStyles(
 		}
 		if cur.Kind == NodeKindElement {
 			if cur.Tag == "template" {
-				// Lifecycle template subtrees are inert until activated.
 				continue
 			}
-			if cur.Attributes != nil && cur.Attributes["style"] != "" {
-				hasAnyStyle = true
-			}
-			switch cur.Tag {
-			case "style":
-				hasAnyStyle = true
-				sources = append(sources, VSSStylesheetSource{
-					VSS:         cur.TextContent(),
-					URL:         docURL,
-					ContentType: strings.TrimSpace(cur.Attributes["type"]),
-					Media:       strings.TrimSpace(cur.Attributes["media"]),
-				})
-			case "link":
+			if cur.Tag == "link" {
 				relTokens := strings.Fields(strings.ToLower(cur.Attributes["rel"]))
 				isStylesheet, isAlternate := false, false
 				for _, tok := range relTokens {
-					if tok == "stylesheet" {
-						isStylesheet = true
-					}
-					if tok == "alternate" {
-						isAlternate = true
-					}
+					isStylesheet = isStylesheet || tok == "stylesheet"
+					isAlternate = isAlternate || tok == "alternate"
 				}
 				href := strings.TrimSpace(cur.Attributes["href"])
 				if isStylesheet && !isAlternate && href != "" {
-					hasAnyStyle = true
 					linkType := strings.TrimSpace(cur.Attributes["type"])
 					if linkType != "" && !IsVSSContentTypeCompatible(linkType, activeDialect) {
 						diags = append(diags, Diagnostic{
@@ -1622,41 +1393,11 @@ func (h *LocalVMLMockHost) compileDocumentStyles(
 							Message:  fmt.Sprintf("skipped <link> stylesheet '%s' with foreign dialect type '%s' (active dialect: '%s')", href, linkType, activeDialect),
 							NodeID:   cur.ID,
 						})
-						continue
+					} else if !offline {
+						if resolved, safe := SanitizeVSSURL(href, docURL); safe {
+							c.autoCacheOnlineStylesheetLocked(resolved, href)
+						}
 					}
-					resolved, safe := SanitizeVSSURL(href, docURL)
-					if !safe {
-						diags = append(diags, Diagnostic{
-							Severity: DiagnosticWarning,
-							Code:     "VSS_UNSAFE_STYLESHEET_URL",
-							Message:  fmt.Sprintf("rejected unsafe <link> stylesheet URL '%s'", href),
-							NodeID:   cur.ID,
-						})
-						continue
-					}
-					sheet, found, errMsg := h.lookupStylesheet(resolved)
-					if errMsg != "" {
-						diags = append(diags, Diagnostic{
-							Severity: DiagnosticWarning,
-							Code:     "VSS_STYLESHEET_FETCH_FAILED",
-							Message:  fmt.Sprintf("failed to load stylesheet '%s': %s", resolved, errMsg),
-							NodeID:   cur.ID,
-						})
-						continue
-					}
-					if !found {
-						continue
-					}
-					effectiveType := sheet.contentType
-					if effectiveType == "" {
-						effectiveType = linkType
-					}
-					sources = append(sources, VSSStylesheetSource{
-						VSS:         sheet.body,
-						URL:         resolved,
-						ContentType: effectiveType,
-						Media:       strings.TrimSpace(cur.Attributes["media"]),
-					})
 				}
 			}
 		}
@@ -1666,79 +1407,254 @@ func (h *LocalVMLMockHost) compileDocumentStyles(
 			}
 		}
 	}
-
-	if len(sources) == 0 {
-		return &VSSCompiledStylesheetSet{ActiveDialect: activeDialect}, diags, hasAnyStyle
-	}
-
-	loader := func(resolvedURL string) VSSImportResult {
-		sheet, found, errMsg := h.lookupStylesheet(resolvedURL)
-		if errMsg != "" {
-			return VSSImportResult{Err: errors.New(errMsg)}
-		}
-		if !found {
-			return VSSImportResult{Found: false}
-		}
-		return VSSImportResult{
-			VSS:         sheet.body,
-			ContentType: sheet.contentType,
-			Found:       true,
-		}
-	}
-
-	compiled := h.vssEngine.Compile(sources, activeDialect, loader)
-	return compiled, diags, true
+	return diags
 }
 
-func (h *LocalVMLMockHost) lookupStylesheet(resolvedURL string) (registeredStylesheet, bool, string) {
+func (c *mockHostCore) autoCacheOnlineStylesheetLocked(resolvedURL, rawHref string) {
 	keys := candidateLookupKeys(resolvedURL)
-
-	h.mu.RLock()
-	offline := h.simulatedOffline
+	if rawHref != "" {
+		keys = append(keys, rawHref)
+	}
+	c.mu.RLock()
+	var sheet registeredStylesheet
+	found := false
 	for _, k := range keys {
-		if offline {
-			if s, ok := h.cachedSheets[k]; ok {
-				h.mu.RUnlock()
-				return s, true, ""
-			}
+		if s, ok := c.onlineStylesheets[k]; ok {
+			sheet, found = s, true
+			break
 		}
 	}
-	if offline {
-		h.mu.RUnlock()
-		return registeredStylesheet{}, false, "offline and stylesheet not in PWA cache"
+	c.mu.RUnlock()
+	if !found {
+		return
 	}
+	c.mu.Lock()
 	for _, k := range keys {
-		if f, ok := h.failingSheets[k]; ok {
-			h.mu.RUnlock()
-			return registeredStylesheet{}, false, f.message
+		c.cachedStylesheets[k] = sheet
+	}
+	c.mu.Unlock()
+	if c.cHost != nil {
+		for _, k := range keys {
+			craneHostRegisterStylesheet(c.cHost, k, sheet.contentType, sheet.body, true)
 		}
 	}
-	for _, k := range keys {
-		if s, ok := h.stylesheets[k]; ok {
-			h.mu.RUnlock()
-			// Cache stylesheet automatically on fetch for offline visits.
-			h.mu.Lock()
-			for _, ck := range keys {
-				h.cachedSheets[ck] = s
-			}
-			h.mu.Unlock()
-			return s, true, ""
-		}
-	}
-	h.mu.RUnlock()
-	return registeredStylesheet{}, false, ""
 }
 
-// MARK: - Internal Tree & Lookup Helpers
+func (c *mockHostCore) checkOfflineClearedMiss(tabID TabID, tab *mockTabMeta, rawURL string) error {
+	c.mu.RLock()
+	miss := c.simulatedOffline && c.pwaCacheInvalidated
+	if miss {
+		for _, k := range candidateLookupKeys(rawURL) {
+			if _, ok := c.pwaCachedRoutes[k]; ok {
+				miss = false
+				break
+			}
+		}
+	}
+	c.mu.RUnlock()
+	if !miss {
+		return nil
+	}
+	navErr := &HostNavigationError{
+		URL:       rawURL,
+		IsOffline: true,
+		Message:   "network offline and route not found in PWA cache",
+	}
+	c.handleNavigationFailure(tabID, tab, navErr)
+	return navErr
+}
 
-func (h *LocalVMLMockHost) lookupTab(tabID TabID) (*mockTabState, error) {
-	h.mu.RLock()
-	tab, ok := h.tabs[tabID]
-	h.mu.RUnlock()
+func (c *mockHostCore) dispatchNavigationEvents(tabID TabID, tab *mockTabMeta, rawURL string, events []queuedHostEvent) error {
+	var navErr *HostNavigationError
+	committed, committedURL := false, rawURL
+
+	for _, ev := range events {
+		switch ev.kind {
+		case queuedEventCommit:
+			c.emitCommit(ev.commit)
+		case queuedEventNavigation:
+			committed = true
+			if ev.nav.URL != "" {
+				committedURL = ev.nav.URL
+			}
+			c.emitNavigation(ev.nav)
+		case queuedEventNavFailure:
+			statusCode := 0
+			if ev.navFailure.StatusCode != nil {
+				statusCode = int(*ev.navFailure.StatusCode)
+			} else if !ev.navFailure.IsOffline && strings.HasPrefix(ev.navFailure.Message, "No VML route registered") {
+				statusCode = 404
+			}
+			failURL := ev.navFailure.URL
+			if failURL == "" {
+				failURL = rawURL
+			}
+			navErr = &HostNavigationError{
+				URL:        failURL,
+				StatusCode: statusCode,
+				IsOffline:  ev.navFailure.IsOffline,
+				Message:    ev.navFailure.Message,
+			}
+		}
+	}
+
+	if navErr != nil {
+		c.handleNavigationFailure(tabID, tab, navErr)
+		return navErr
+	}
+	if committed {
+		c.setConnectionState(tabID, tab, ConnectionState{Kind: ConnectionConnected, URL: committedURL})
+	}
+	return nil
+}
+
+func (c *mockHostCore) dispatchReactiveCommits(events []queuedHostEvent) {
+	var pendingDiags []Diagnostic
+	for _, ev := range events {
+		switch ev.kind {
+		case queuedEventConsole:
+			if ev.hasDiag {
+				pendingDiags = append(pendingDiags, ev.diag)
+			}
+		case queuedEventCommit:
+			commit := ev.commit
+			if len(pendingDiags) > 0 {
+				commit.Diagnostics = append(commit.Diagnostics, pendingDiags...)
+				pendingDiags = nil
+			}
+			c.emitCommit(commit)
+		}
+	}
+}
+
+func (c *mockHostCore) handleNavigationFailure(tabID TabID, tab *mockTabMeta, navErr *HostNavigationError) {
+	c.emitNavigation(NavigationEvent{
+		TabID:      tabID,
+		Kind:       NavigationFailed,
+		URL:        navErr.URL,
+		StatusCode: navErr.StatusCode,
+		Error:      navErr.Message,
+		IsOffline:  navErr.IsOffline,
+	})
+	if navErr.IsOffline {
+		c.setConnectionState(tabID, tab, ConnectionState{
+			Kind:      ConnectionDisconnected,
+			Reason:    navErr.Message,
+			URL:       navErr.URL,
+			IsOffline: true,
+		})
+	} else {
+		c.setConnectionState(tabID, tab, ConnectionState{
+			Kind:       ConnectionError,
+			Reason:     navErr.Message,
+			URL:        navErr.URL,
+			StatusCode: navErr.StatusCode,
+		})
+	}
+}
+
+func (c *mockHostCore) emitCommit(commit RenderCommit) {
+	for _, l := range snapshotListeners(&c.mu, c.commitListeners) {
+		l.fn(commit)
+	}
+}
+
+func (c *mockHostCore) emitNavigation(ev NavigationEvent) {
+	for _, l := range snapshotListeners(&c.mu, c.navListeners) {
+		l.fn(ev)
+	}
+}
+
+func (c *mockHostCore) setConnectionState(tabID TabID, tab *mockTabMeta, state ConnectionState) {
+	c.mu.Lock()
+	tab.connectionState = state
+	listeners := append([]listenerEntry[func(TabID, ConnectionState)](nil), c.connListeners...)
+	c.mu.Unlock()
+	for _, l := range listeners {
+		l.fn(tabID, state)
+	}
+}
+
+func (c *mockHostCore) emitDialogRequest(req DialogRequest) {
+	for _, l := range snapshotListeners(&c.mu, c.dialogReqListeners) {
+		l.fn(req)
+	}
+}
+
+func (c *mockHostCore) emitInput(tabID TabID, ev InputEvent) {
+	for _, l := range snapshotListeners(&c.mu, c.inputListeners) {
+		l.fn(tabID, ev)
+	}
+}
+
+func (c *mockHostCore) emitDialogResponse(resp DialogResponse) {
+	for _, l := range snapshotListeners(&c.mu, c.dialogResListeners) {
+		l.fn(resp)
+	}
+}
+
+// MARK: - Query & Lookup Helpers
+
+func (c *mockHostCore) lookupTab(tabID TabID) (*mockTabMeta, error) {
+	c.mu.RLock()
+	tab, ok := c.tabs[tabID]
+	c.mu.RUnlock()
 	if !ok {
 		return nil, ErrTabNotFound
 	}
 	return tab, nil
+}
+
+func (c *mockHostCore) queryTabTreeLocked(tabID TabID) *SubtreeNode {
+	if c.cHost == nil {
+		return nil
+	}
+	raw, st := craneHostQuery(c.cHost, craneQueryTabTree, tabID)
+	if st != 0 || len(raw) == 0 {
+		return nil
+	}
+	wroot, err := newWireDecoder(raw).readSubtreeNode()
+	if err != nil {
+		return nil
+	}
+	return subtreeFromWire(wroot)
+}
+
+func (c *mockHostCore) queryTabHistory(tabID TabID) (wireTabHistory, bool) {
+	c.hostMu.RLock()
+	defer c.hostMu.RUnlock()
+	return c.queryTabHistoryLocked(tabID)
+}
+
+func (c *mockHostCore) queryTabHistoryLocked(tabID TabID) (wireTabHistory, bool) {
+	if c.cHost == nil {
+		return wireTabHistory{}, false
+	}
+	raw, st := craneHostQuery(c.cHost, craneQueryTabHistory, tabID)
+	if st != 0 || len(raw) == 0 {
+		return wireTabHistory{}, false
+	}
+	h, err := newWireDecoder(raw).readTabHistory()
+	return h, err == nil
+}
+
+func (c *mockHostCore) lookupStaticOrCachedVML(rawURL string, offline bool) string {
+	keys := candidateLookupKeys(rawURL)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !offline {
+		for _, k := range keys {
+			if v, ok := c.staticRoutes[k]; ok {
+				return v
+			}
+		}
+	}
+	for _, k := range keys {
+		if v, ok := c.pwaCachedRoutes[k]; ok {
+			return v
+		}
+	}
+	return ""
 }
 
 func candidateLookupKeys(raw string) []string {
@@ -1766,162 +1682,490 @@ func candidateLookupKeys(raw string) []string {
 	return out
 }
 
-func findNodeOrDetached(tab *mockTabState, id NodeID) *SubtreeNode {
-	if id == 0 {
-		return nil
-	}
-	if tab.root != nil {
-		if n := tab.root.FindByID(id); n != nil {
-			return n
+// MARK: - Go <-> Wire RenderOp & Event Translation
+
+func opsNeedTreeSnapshot(ops []RenderOp) bool {
+	for _, op := range ops {
+		if _, ok := op.(InsertChildOp); ok {
+			return true
 		}
 	}
-	return tab.detached[id]
+	return false
 }
 
-func findParentNode(root *SubtreeNode, targetID NodeID) *SubtreeNode {
-	if root == nil || targetID == 0 || root.ID == targetID {
-		return nil
-	}
-	stack := []*SubtreeNode{root}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		for _, ch := range cur.Children {
-			if ch == nil {
-				continue
-			}
-			if ch.ID == targetID {
-				return cur
-			}
-			stack = append(stack, ch)
-		}
-	}
-	return nil
-}
-
-func detachNode(root *SubtreeNode, targetID NodeID) *SubtreeNode {
-	parent := findParentNode(root, targetID)
-	if parent == nil {
-		return nil
-	}
-	for i, ch := range parent.Children {
-		if ch != nil && ch.ID == targetID {
-			parent.Children = append(parent.Children[:i], parent.Children[i+1:]...)
-			return ch
-		}
-	}
-	return nil
-}
-
-func isDescendantOrSelf(root *SubtreeNode, targetID NodeID) bool {
-	if root == nil {
-		return false
-	}
-	return root.FindByID(targetID) != nil
-}
-
-func advanceTabNextID(tab *mockTabState, node *SubtreeNode) {
-	if node == nil {
+func (c *mockHostCore) allocateSubtreeIDsLocked(tabID TabID, node *SubtreeNode) {
+	if node == nil || c.cHost == nil {
 		return
 	}
+	var missing []*SubtreeNode
 	stack := []*SubtreeNode{node}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if cur.ID >= tab.nextNodeID {
-			tab.nextNodeID = cur.ID + 1
+		if cur == nil {
+			continue
 		}
-		for _, ch := range cur.Children {
-			if ch != nil {
-				stack = append(stack, ch)
+		if cur.ID == 0 {
+			missing = append(missing, cur)
+		}
+		for i := len(cur.Children) - 1; i >= 0; i-- {
+			if cur.Children[i] != nil {
+				stack = append(stack, cur.Children[i])
 			}
 		}
 	}
-}
-
-func isStylesheetNode(n *SubtreeNode) bool {
-	return n != nil && n.Kind == NodeKindElement && (n.Tag == "style" || n.Tag == "link")
-}
-
-func subtreeContainsStylesheet(root *SubtreeNode) bool {
-	if root == nil {
-		return false
+	if len(missing) == 0 {
+		return
 	}
-	stack := []*SubtreeNode{root}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if isStylesheetNode(cur) {
-			return true
-		}
-		for _, ch := range cur.Children {
-			if ch != nil {
-				stack = append(stack, ch)
-			}
+	if base, ok := craneHostAllocateNodeIDs(c.cHost, tabID, uint64(len(missing))); ok {
+		for i, n := range missing {
+			n.ID = base + NodeID(i)
 		}
 	}
-	return false
 }
 
-func opsIntroduceInlineStyle(ops []RenderOp) bool {
+func (c *mockHostCore) translateGoOpsToWireLocked(
+	tabID TabID,
+	tab *mockTabMeta,
+	shadowTree *SubtreeNode,
+	ops []RenderOp,
+) ([]wireRenderOp, []RenderOp) {
+	var wireOps []wireRenderOp
+	var passthrough []RenderOp
+
 	for _, op := range ops {
 		switch o := op.(type) {
-		case SetAttributeOp:
-			if o.Name == "style" && o.Value != "" {
-				return true
-			}
-		case InsertChildOp:
-			if subtreeHasInlineStyle(o.Node) {
-				return true
-			}
 		case ReplaceRootOp:
-			if subtreeHasInlineStyle(o.Root) {
-				return true
+			cloned := o.Root.Clone()
+			c.allocateSubtreeIDsLocked(tabID, cloned)
+			c.mu.Lock()
+			tab.detached = make(map[NodeID]*SubtreeNode)
+			c.mu.Unlock()
+			shadowTree = cloned.Clone()
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpResetDocument, Root: subtreeToWire(cloned)})
+
+		case CreateNodeOp:
+			if o.Node != nil {
+				cloned := o.Node.Clone()
+				c.allocateSubtreeIDsLocked(tabID, cloned)
+				c.mu.Lock()
+				tab.detached[cloned.ID] = cloned
+				c.mu.Unlock()
+				passthrough = append(passthrough, CreateNodeOp{Node: cloned.Clone()})
 			}
+
+		case InsertChildOp:
+			if shadowTree == nil {
+				continue
+			}
+			parent := shadowTree.FindByID(o.ParentID)
+			if parent == nil {
+				continue
+			}
+			child := c.resolveInsertChildLocked(tabID, tab, shadowTree, parent, o)
+			if child == nil {
+				continue
+			}
+			insertPos := resolveInsertIndex(parent.Children, o)
+			var prevSib *NodeID
+			if insertPos > 0 && insertPos-1 < len(parent.Children) && parent.Children[insertPos-1] != nil {
+				pid := parent.Children[insertPos-1].ID
+				prevSib = &pid
+			}
+			wireOps = append(wireOps, wireRenderOp{
+				Tag:               wireOpInsertSubtree,
+				ParentID:          o.ParentID,
+				PreviousSiblingID: prevSib,
+				Node:              subtreeToWire(child),
+			})
+			shadowInsertChild(shadowTree, parent, child, insertPos)
+
+		case RemoveNodeOp:
+			c.mu.Lock()
+			delete(tab.detached, o.NodeID)
+			c.mu.Unlock()
+			if shadowTree != nil {
+				if shadowTree.ID == o.NodeID {
+					shadowTree = nil
+				} else {
+					detachFromShadow(shadowTree, o.NodeID)
+				}
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpRemoveNode, NodeID: o.NodeID})
+
+		case SetAttributeOp:
+			if c.mutateDetached(tab, o.NodeID, func(n *SubtreeNode) {
+				if n.Attributes == nil {
+					n.Attributes = make(map[string]string)
+				}
+				n.Attributes[o.Name] = o.Value
+			}) {
+				passthrough = append(passthrough, o)
+				continue
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetAttribute, NodeID: o.NodeID, Name: o.Name, Value: o.Value})
+
+		case RemoveAttributeOp:
+			if c.mutateDetached(tab, o.NodeID, func(n *SubtreeNode) { delete(n.Attributes, o.Name) }) {
+				passthrough = append(passthrough, o)
+				continue
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpRemoveAttribute, NodeID: o.NodeID, Name: o.Name})
+
+		case SetTextOp:
+			if c.mutateDetached(tab, o.NodeID, func(n *SubtreeNode) { n.Text = o.Text }) {
+				passthrough = append(passthrough, o)
+				continue
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetText, NodeID: o.NodeID, Text: o.Text})
+
+		case SetControlStateOp:
+			if c.mutateDetached(tab, o.NodeID, func(n *SubtreeNode) { cp := o.State.Clone(); n.ControlState = &cp }) {
+				passthrough = append(passthrough, o)
+				continue
+			}
+			cp := o.State
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetControlState, NodeID: o.NodeID, ControlState: controlStateToWire(&cp)})
+
+		case SetFocusOp:
+			var focusID *NodeID
+			if o.NodeID != 0 {
+				id := o.NodeID
+				focusID = &id
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetFocus, FocusNodeID: focusID})
+
+		case SetInteractionStatesOp:
+			if c.mutateDetached(tab, o.NodeID, func(n *SubtreeNode) { n.InteractionStates = o.States }) {
+				passthrough = append(passthrough, o)
+				continue
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetInteractionStates, NodeID: o.NodeID, InteractionStates: uint32(o.States)})
+
+		case ClearStylesOp:
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetResolvedStyles, NodeID: o.NodeID, HasResolvedStyles: false})
+
+		case SetInternedStylesOp:
+			indices := make([]uint32, len(o.Indices))
+			for i, idx := range o.Indices {
+				indices[i] = uint32(idx)
+			}
+			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetInternedStyles, NodeID: o.NodeID, StyleIndices: indices})
 		}
 	}
-	return false
+	return wireOps, passthrough
 }
 
-func subtreeHasInlineStyle(root *SubtreeNode) bool {
-	if root == nil {
+func (c *mockHostCore) resolveInsertChildLocked(tabID TabID, tab *mockTabMeta, shadowTree, parent *SubtreeNode, o InsertChildOp) *SubtreeNode {
+	if o.Node != nil {
+		child := o.Node.Clone()
+		c.allocateSubtreeIDsLocked(tabID, child)
+		c.mu.Lock()
+		delete(tab.detached, child.ID)
+		c.mu.Unlock()
+		return child
+	}
+	if o.ChildID == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	staged, ok := tab.detached[o.ChildID]
+	if ok {
+		delete(tab.detached, o.ChildID)
+	}
+	c.mu.Unlock()
+	if ok {
+		return staged
+	}
+	if existing := shadowTree.FindByID(o.ChildID); existing != nil && existing.FindByID(parent.ID) == nil {
+		return existing.Clone()
+	}
+	return nil
+}
+
+func (c *mockHostCore) mutateDetached(tab *mockTabMeta, id NodeID, fn func(*SubtreeNode)) bool {
+	if id == 0 {
 		return false
 	}
-	stack := []*SubtreeNode{root}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if cur.Kind == NodeKindElement && cur.Attributes != nil && cur.Attributes["style"] != "" {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(tab.detached) == 0 {
+		return false
+	}
+	if n, ok := tab.detached[id]; ok {
+		fn(n)
+		return true
+	}
+	for _, root := range tab.detached {
+		if n := root.FindByID(id); n != nil {
+			fn(n)
 			return true
-		}
-		for _, ch := range cur.Children {
-			if ch != nil {
-				stack = append(stack, ch)
-			}
 		}
 	}
 	return false
 }
 
-func collectResolvedStyleMap(root *SubtreeNode) map[NodeID][]string {
-	out := make(map[NodeID][]string)
-	if root == nil {
-		return out
+func resolveInsertIndex(children []*SubtreeNode, o InsertChildOp) int {
+	switch {
+	case o.BeforeID != 0:
+		for i, ch := range children {
+			if ch != nil && ch.ID == o.BeforeID {
+				return i
+			}
+		}
+	case o.AfterID != 0:
+		for i, ch := range children {
+			if ch != nil && ch.ID == o.AfterID {
+				return i + 1
+			}
+		}
+	case o.Index != nil:
+		idx := *o.Index
+		if idx < 0 {
+			return 0
+		}
+		if idx > len(children) {
+			return len(children)
+		}
+		return idx
+	}
+	return len(children)
+}
+
+func shadowInsertChild(root, parent, child *SubtreeNode, insertPos int) {
+	if existing := root.FindByID(child.ID); existing != nil {
+		if existing.FindByID(parent.ID) != nil {
+			return
+		}
+		detachFromShadow(root, child.ID)
+	}
+	if insertPos < 0 {
+		insertPos = 0
+	}
+	if insertPos > len(parent.Children) {
+		insertPos = len(parent.Children)
+	}
+	parent.Children = append(parent.Children, nil)
+	copy(parent.Children[insertPos+1:], parent.Children[insertPos:])
+	parent.Children[insertPos] = child
+}
+
+func detachFromShadow(root *SubtreeNode, targetID NodeID) {
+	if root == nil || targetID == 0 {
+		return
 	}
 	stack := []*SubtreeNode{root}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if len(cur.ResolvedStyles) > 0 {
-			cp := make([]string, len(cur.ResolvedStyles))
-			copy(cp, cur.ResolvedStyles)
-			out[cur.ID] = cp
+		for i, ch := range cur.Children {
+			if ch == nil {
+				continue
+			}
+			if ch.ID == targetID {
+				cur.Children = append(cur.Children[:i], cur.Children[i+1:]...)
+				return
+			}
+			stack = append(stack, ch)
 		}
-		for _, ch := range cur.Children {
-			if ch != nil {
-				stack = append(stack, ch)
+	}
+}
+
+func renderCommitFromWire(wc wireRenderCommit) RenderCommit {
+	styleTable := append([]string(nil), wc.StyleTable...)
+	indexByStmt := make(map[string]int, len(styleTable))
+	for i, s := range styleTable {
+		indexByStmt[s] = i
+	}
+
+	ops := make([]RenderOp, 0, len(wc.Ops))
+	for _, wop := range wc.Ops {
+		switch wop.Tag {
+		case wireOpResetDocument:
+			ops = append(ops, ReplaceRootOp{Root: subtreeFromWire(wop.Root)})
+		case wireOpInsertSubtree:
+			node := subtreeFromWire(wop.Node)
+			if wop.PreviousSiblingID != nil {
+				ops = append(ops, InsertChildOp{ParentID: wop.ParentID, AfterID: *wop.PreviousSiblingID, Node: node})
+			} else {
+				ops = append(ops, InsertChildOp{ParentID: wop.ParentID, Index: IntPtr(0), Node: node})
+			}
+		case wireOpRemoveNode:
+			ops = append(ops, RemoveNodeOp{NodeID: wop.NodeID})
+		case wireOpSetAttribute:
+			ops = append(ops, SetAttributeOp{NodeID: wop.NodeID, Name: wop.Name, Value: wop.Value})
+		case wireOpRemoveAttribute:
+			ops = append(ops, RemoveAttributeOp{NodeID: wop.NodeID, Name: wop.Name})
+		case wireOpSetText:
+			ops = append(ops, SetTextOp{NodeID: wop.NodeID, Text: wop.Text})
+		case wireOpSetControlState:
+			if cs := controlStateFromWire(wop.ControlState); cs != nil {
+				ops = append(ops, SetControlStateOp{NodeID: wop.NodeID, State: *cs})
+			} else {
+				ops = append(ops, SetControlStateOp{NodeID: wop.NodeID})
+			}
+		case wireOpSetFocus:
+			var nid NodeID
+			if wop.FocusNodeID != nil {
+				nid = *wop.FocusNodeID
+			}
+			ops = append(ops, SetFocusOp{NodeID: nid})
+		case wireOpSetInteractionStates:
+			ops = append(ops, SetInteractionStatesOp{NodeID: wop.NodeID, States: InteractionStates(wop.InteractionStates)})
+		case wireOpSetResolvedStyles:
+			if !wop.HasResolvedStyles || len(wop.ResolvedStyles) == 0 {
+				ops = append(ops, ClearStylesOp{NodeID: wop.NodeID})
+			} else {
+				indices := make([]int, len(wop.ResolvedStyles))
+				for i, stmt := range wop.ResolvedStyles {
+					idx, ok := indexByStmt[stmt]
+					if !ok {
+						idx = len(styleTable)
+						styleTable = append(styleTable, stmt)
+						indexByStmt[stmt] = idx
+					}
+					indices[i] = idx
+				}
+				ops = append(ops, SetInternedStylesOp{NodeID: wop.NodeID, Indices: indices})
+			}
+		case wireOpSetInternedStyles:
+			if len(wop.StyleIndices) == 0 {
+				ops = append(ops, ClearStylesOp{NodeID: wop.NodeID})
+			} else {
+				indices := make([]int, len(wop.StyleIndices))
+				for i, idx := range wop.StyleIndices {
+					indices[i] = int(idx)
+				}
+				ops = append(ops, SetInternedStylesOp{NodeID: wop.NodeID, Indices: indices})
 			}
 		}
 	}
-	return out
+	return RenderCommit{TabID: wc.TabID, Revision: wc.Sequence, Ops: ops, StyleTable: styleTable}
+}
+
+func mergeCommitEvents(tabID TabID, events []queuedHostEvent) (RenderCommit, bool) {
+	var commits []RenderCommit
+	var diags []Diagnostic
+	for _, ev := range events {
+		switch ev.kind {
+		case queuedEventConsole:
+			if ev.hasDiag {
+				diags = append(diags, ev.diag)
+			}
+		case queuedEventCommit:
+			if ev.tabID == tabID || ev.commit.TabID == tabID {
+				commits = append(commits, ev.commit)
+			}
+		}
+	}
+	if len(commits) == 0 {
+		return RenderCommit{}, false
+	}
+	if len(commits) == 1 {
+		out := commits[0]
+		if len(diags) > 0 {
+			out.Diagnostics = append(out.Diagnostics, diags...)
+		}
+		return out, true
+	}
+
+	merged := RenderCommit{TabID: tabID, Diagnostics: diags}
+	indexByStmt := make(map[string]int)
+	for _, c := range commits {
+		if c.Revision > merged.Revision {
+			merged.Revision = c.Revision
+		}
+		merged.Diagnostics = append(merged.Diagnostics, c.Diagnostics...)
+		for _, op := range c.Ops {
+			iso, ok := op.(SetInternedStylesOp)
+			if !ok {
+				merged.Ops = append(merged.Ops, op)
+				continue
+			}
+			remapped := make([]int, 0, len(iso.Indices))
+			for _, oldIdx := range iso.Indices {
+				if oldIdx < 0 || oldIdx >= len(c.StyleTable) {
+					continue
+				}
+				stmt := c.StyleTable[oldIdx]
+				newIdx, exists := indexByStmt[stmt]
+				if !exists {
+					newIdx = len(merged.StyleTable)
+					merged.StyleTable = append(merged.StyleTable, stmt)
+					indexByStmt[stmt] = newIdx
+				}
+				remapped = append(remapped, newIdx)
+			}
+			merged.Ops = append(merged.Ops, SetInternedStylesOp{NodeID: iso.NodeID, Indices: remapped})
+		}
+	}
+	return merged, true
+}
+
+func eventsHaveFailure(events []queuedHostEvent) bool {
+	for _, ev := range events {
+		if ev.kind == queuedEventNavFailure {
+			return true
+		}
+	}
+	return false
+}
+
+func navigationEventFromWire(w wireNavigationEvent) NavigationEvent {
+	kind := NavigationCommitted
+	switch w.Kind {
+	case 0:
+		kind = NavigationStarted
+	case 3:
+		kind = NavigationFailed
+	}
+	title := ""
+	if w.Title != nil {
+		title = *w.Title
+	}
+	hint := PresentationPush
+	switch w.PresentationHint {
+	case wirePresentationReplace:
+		hint = PresentationReplace
+	case wirePresentationSheet, wirePresentationFullScreenCover:
+		hint = PresentationModal
+	case wirePresentationPopToRoot:
+		hint = PresentationPopToRoot
+	}
+	return NavigationEvent{
+		TabID:            w.TabID,
+		Kind:             kind,
+		URL:              w.URL,
+		Title:            title,
+		PresentationHint: hint,
+		EntryIndex:       int(w.EntryIndex),
+	}
+}
+
+func dialogKindToWire(k DialogKind) uint8 {
+	switch k {
+	case DialogConfirm:
+		return 1
+	case DialogPrompt:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func dialogRequestFromWire(w wireDialogRequest) DialogRequest {
+	kind := DialogAlert
+	switch w.Kind {
+	case 1:
+		kind = DialogConfirm
+	case 2:
+		kind = DialogPrompt
+	}
+	return DialogRequest{
+		ID:           w.ID,
+		TabID:        w.TabID,
+		Kind:         kind,
+		Message:      w.Message,
+		DefaultValue: w.DefaultText,
+	}
 }
