@@ -1,12 +1,16 @@
 package showcase
 
 import (
+	"encoding/base64"
 	"fmt"
 	"html"
 	"strings"
 
 	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"dev.fyre.bubbletea/pkg/fyrebubbletea"
 )
+
+var demoMediaDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(fyrebubbletea.MakeDemoGradientPNGBytes(32, 16))
 
 // ShowcaseState holds the live interactive state rendered by showcase fixtures.
 type ShowcaseState struct {
@@ -44,6 +48,16 @@ type ShowcaseState struct {
 	ChartSpark    []int
 	ChartBars     []ChartBarDatum
 
+	// /media
+	MediaMode string // "halfblock" or "ascii"
+
+	// /indicators
+	IndicatorCPU         float64
+	IndicatorMem         float64
+	IndicatorNet         float64
+	IndicatorAlertSwitch bool
+	IndicatorStatus      string
+
 	// /navigation
 	NavModalOpen    bool
 	NavDialogStatus string
@@ -69,7 +83,7 @@ type ChartBarDatum struct {
 	Value int
 }
 
-// DefaultShowcaseState returns clean, realistic initial data for all 14 routes.
+// DefaultShowcaseState returns clean, realistic initial data for all 16 routes.
 func DefaultShowcaseState() *ShowcaseState {
 	rows := make([]string, 20)
 	for i := range rows {
@@ -99,6 +113,12 @@ func DefaultShowcaseState() *ShowcaseState {
 			{Label: "Diff Apply", Value: 98},
 			{Label: "LipGloss", Value: 76},
 		},
+		MediaMode:            "halfblock",
+		IndicatorCPU:         72,
+		IndicatorMem:         58,
+		IndicatorNet:         84,
+		IndicatorAlertSwitch: true,
+		IndicatorStatus:      "All cluster nodes healthy — 4/4 online",
 		NavDialogStatus: "Ready to push routes or open overlays",
 		LifecycleStatus: "Online — Tier 1 live <head> templates ingested & PWA cache warm",
 		ResiliencyLog:   "Clean baseline — 0 diagnostics. Inject a fault below to test isolation.",
@@ -117,6 +137,8 @@ var Fixtures = map[string]func(state *ShowcaseState, profile fyrebridge.ClientPr
 	"/layout":               RenderLayoutVML,
 	"/collections":          RenderCollectionsVML,
 	"/charts":               RenderChartsVML,
+	"/media":                RenderMediaVML,
+	"/indicators":           RenderIndicatorsVML,
 	"/animations":           RenderAnimationsVML,
 	"/navigation":           RenderNavigationVML,
 	"/navigation/detail/1":  RenderNavigationDetail1VML,
@@ -591,9 +613,120 @@ func RenderChartsVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string {
           %s
         </BarChart>
       </Card>
+      <HStack split="true" spacing="2">
+        <Canvas id="chart-canvas-braille" title="Braille Canvas (2x4/cell)" marker="braille" width="38" height="6">
+          <CanvasWave amplitude="30" frequency="2" color="#38BDF8"/>
+          <CanvasOrbit cx="50" cy="50" rx="34" ry="34" color="#7C6EF6"/>
+        </Canvas>
+        <Canvas id="chart-canvas-halfblock" title="HalfBlock Canvas (1x2/cell)" marker="halfblock" width="38" height="6">
+          <CanvasRect x="10" y="16" width="30" height="54" fill="true" color="#34D399"/>
+          <CanvasCircle cx="70" cy="50" r="24" color="#FBBF24"/>
+          <CanvasLine x1="5" y1="86" x2="95" y2="14" color="#FB7185"/>
+        </Canvas>
+      </HStack>
     </VStack>
   </body>
 </vml>`, st.ChartProgress, strings.Join(sparkStrs, ","), barsXML.String())
+}
+
+// RenderMediaVML builds screen 10: /media.
+func RenderMediaVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string {
+	mode := st.MediaMode
+	if mode == "" {
+		mode = "halfblock"
+	}
+	return fmt.Sprintf(`<!doctype bubbletea+vml>
+<vml>
+  <head>
+    <title>Media &amp; System Icons</title>
+  </head>
+  <body>
+    <VStack spacing="1">
+      <HStack spacing="2">
+        <Button id="media-toggle-mode" variant="primary">Raster Mode: %s</Button>
+        <Badge variant="info">LRU ImageCache Active</Badge>
+      </HStack>
+      <HStack split="true" spacing="2">
+        <Card title="AsyncImage Terminal Raster">
+          <VStack spacing="1">
+            <AsyncImage id="media-demo-img" src="%s" alt="Fyre Gradient Asset (32x16 PNG)" width="24" height="6" mode="%s"/>
+            <AsyncImage id="media-fallback-img" src="" alt="Alt-Text Graceful Fallback"/>
+          </VStack>
+        </Card>
+        <Card title="System Icons &amp; Labels">
+          <VStack spacing="0">
+            <HStack spacing="2">
+              <Image systemName="star.fill" alt="Featured" color="#FBBF24"/>
+              <Image systemName="bolt.fill" alt="Fast Diff" color="#38BDF8"/>
+              <Image systemName="terminal" alt="Bubble Tea v2" color="#7C6EF6"/>
+            </HStack>
+            <HStack spacing="2">
+              <Image systemName="wifi" alt="Connected" color="#34D399"/>
+              <Image systemName="lock.fill" alt="Strict XML" color="#38BDF8"/>
+              <Image systemName="chart.bar" alt="Telemetry" color="#FBBF24"/>
+            </HStack>
+            <Divider/>
+            <Label icon="sparkles">Adaptive Unicode / ASCII icon catalog</Label>
+            <Label icon="checkmark.circle">Zero external font binaries needed</Label>
+          </VStack>
+        </Card>
+      </HStack>
+    </VStack>
+  </body>
+</vml>`, xmlEsc(strings.ToUpper(mode)), demoMediaDataURL, xmlEsc(mode))
+}
+
+// RenderIndicatorsVML builds screen 11: /indicators.
+func RenderIndicatorsVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string {
+	overall := (st.IndicatorCPU + st.IndicatorMem + st.IndicatorNet) / 3.0
+	return fmt.Sprintf(`<!doctype bubbletea+vml>
+<vml>
+  <head>
+    <title>Indicators &amp; Status</title>
+  </head>
+  <body>
+    <VStack spacing="1">
+      <HStack spacing="2">
+        <Button id="ind-pulse" variant="primary">Simulate Load Spike</Button>
+        <Button id="ind-reset" variant="secondary">Normalize</Button>
+        <Switch id="ind-switch" checked="%s">Live Alert Monitoring</Switch>
+      </HStack>
+      <HStack split="true" spacing="2">
+        <Card title="LineGauges &amp; Progress">
+          <VStack spacing="1">
+            <LineGauge id="ind-cpu" label="CPU " min="0" max="100" value="%g" animated="true" color="#38BDF8"/>
+            <LineGauge id="ind-mem" label="Mem " min="0" max="100" value="%g" animated="true" color="#34D399"/>
+            <LineGauge id="ind-net" label="Net " min="0" max="100" value="%g" animated="true" color="#FBBF24"/>
+            <Divider/>
+            <Progress id="ind-overall" label="Load" min="0" max="100" value="%.0f"/>
+          </VStack>
+        </Card>
+        <Card title="Spinners &amp; Status Badges">
+          <VStack spacing="1">
+            <HStack spacing="1">
+              <Badge variant="success">HEALTHY</Badge>
+              <Badge variant="info">SYNCING</Badge>
+              <Badge variant="warning">DEGRADED</Badge>
+              <Badge variant="danger">CRITICAL</Badge>
+              <Badge variant="neutral">IDLE</Badge>
+            </HStack>
+            <Spinner kind="minidot" label="Control plane heartbeat"/>
+            <Spinner kind="meter" label="Telemetry stream"/>
+            <Divider/>
+            <Text id="ind-live-status" aria-live="polite" variant="info">%s</Text>
+          </VStack>
+        </Card>
+      </HStack>
+    </VStack>
+  </body>
+</vml>`,
+		boolStr(st.IndicatorAlertSwitch),
+		st.IndicatorCPU,
+		st.IndicatorMem,
+		st.IndicatorNet,
+		overall,
+		xmlEsc(st.IndicatorStatus),
+	)
 }
 
 // RenderAnimationsVML builds screen 10: /animations.

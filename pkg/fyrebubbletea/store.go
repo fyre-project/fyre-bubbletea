@@ -11,30 +11,48 @@ import (
 	"dev.fyre.bubbletea/pkg/fyrebridge"
 )
 
+// ScrollPosition records the target scroll offset set by a ScrollToOp.
+type ScrollPosition struct {
+	X        float64
+	Y        float64
+	Animated bool
+}
+
+// PendingScrollIntoView records an unconsumed ScrollIntoViewOp for the next render pass.
+type PendingScrollIntoView struct {
+	NodeID   fyrebridge.NodeID
+	Anchor   fyrebridge.ScrollAnchor
+	Animated bool
+}
+
 // Store maintains a tab's live VML DOM tree, O(1) node index, interned VSS
-// style table, revision metrics, and structured diagnostics.
+// style table, scroll targets, revision metrics, and structured diagnostics.
 type Store struct {
-	mu                sync.RWMutex
-	root              *fyrebridge.SubtreeNode
-	nodesByID         map[fyrebridge.NodeID]*fyrebridge.SubtreeNode
-	parentByID        map[fyrebridge.NodeID]fyrebridge.NodeID
-	detached          map[fyrebridge.NodeID]*fyrebridge.SubtreeNode
-	styleTable        []string
-	focusedNodeID     fyrebridge.NodeID
-	revision          uint64
-	commitCount       uint64
-	lastOpCount       int
-	lastApplyDuration time.Duration
-	commitDiagnostics []fyrebridge.Diagnostic
-	renderDiagnostics []fyrebridge.Diagnostic
+	mu                    sync.RWMutex
+	root                  *fyrebridge.SubtreeNode
+	nodesByID             map[fyrebridge.NodeID]*fyrebridge.SubtreeNode
+	parentByID            map[fyrebridge.NodeID]fyrebridge.NodeID
+	detached              map[fyrebridge.NodeID]*fyrebridge.SubtreeNode
+	scrollPositions       map[fyrebridge.NodeID]ScrollPosition
+	pendingDocScroll      *ScrollPosition
+	pendingScrollIntoView *PendingScrollIntoView
+	styleTable            []string
+	focusedNodeID         fyrebridge.NodeID
+	revision              uint64
+	commitCount           uint64
+	lastOpCount           int
+	lastApplyDuration     time.Duration
+	commitDiagnostics     []fyrebridge.Diagnostic
+	renderDiagnostics     []fyrebridge.Diagnostic
 }
 
 // NewStore creates an empty reactive DOM Store.
 func NewStore() *Store {
 	return &Store{
-		nodesByID:  make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode),
-		parentByID: make(map[fyrebridge.NodeID]fyrebridge.NodeID),
-		detached:   make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode),
+		nodesByID:       make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode),
+		parentByID:      make(map[fyrebridge.NodeID]fyrebridge.NodeID),
+		detached:        make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode),
+		scrollPositions: make(map[fyrebridge.NodeID]ScrollPosition),
 	}
 }
 
@@ -84,6 +102,10 @@ func (s *Store) ApplyCommit(commit fyrebridge.RenderCommit) {
 			s.applySetInternedStylesLocked(o, styleLookup)
 		case fyrebridge.ClearStylesOp:
 			s.applyClearStylesLocked(o)
+		case fyrebridge.ScrollToOp:
+			s.applyScrollToLocked(o)
+		case fyrebridge.ScrollIntoViewOp:
+			s.applyScrollIntoViewLocked(o)
 		}
 	}
 
@@ -108,6 +130,9 @@ func (s *Store) applyReplaceRootLocked(op fyrebridge.ReplaceRootOp) {
 	s.nodesByID = make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode)
 	s.parentByID = make(map[fyrebridge.NodeID]fyrebridge.NodeID)
 	s.detached = make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode)
+	s.scrollPositions = make(map[fyrebridge.NodeID]ScrollPosition)
+	s.pendingDocScroll = nil
+	s.pendingScrollIntoView = nil
 	s.focusedNodeID = 0
 
 	if op.Root == nil {
@@ -317,6 +342,124 @@ func (s *Store) applyClearStylesLocked(op fyrebridge.ClearStylesOp) {
 		return
 	}
 	n.ResolvedStyles = nil
+}
+
+func (s *Store) applyScrollToLocked(op fyrebridge.ScrollToOp) {
+	pos := ScrollPosition{X: op.X, Y: op.Y, Animated: op.Animated}
+	if pos.X < 0 {
+		pos.X = 0
+	}
+	if pos.Y < 0 {
+		pos.Y = 0
+	}
+	if op.NodeID == 0 || (s.root != nil && op.NodeID == s.root.ID) {
+		s.pendingDocScroll = &pos
+		return
+	}
+	if n := s.nodesByID[op.NodeID]; n != nil && (n.Tag == "body" || n.Tag == "vml") {
+		s.pendingDocScroll = &pos
+		return
+	}
+	s.scrollPositions[op.NodeID] = pos
+}
+
+func (s *Store) applyScrollIntoViewLocked(op fyrebridge.ScrollIntoViewOp) {
+	if op.NodeID == 0 {
+		return
+	}
+	s.pendingScrollIntoView = &PendingScrollIntoView{
+		NodeID:   op.NodeID,
+		Anchor:   op.Anchor,
+		Animated: op.Animated,
+	}
+}
+
+// OptimisticSetAttribute mutates an attribute locally on nodeID immediately
+// (used for two-way `$binding` optimistic updates prior to host round-trip).
+func (s *Store) OptimisticSetAttribute(nodeID fyrebridge.NodeID, name string, value *string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.lookupNodeLocked(nodeID)
+	if n == nil {
+		return false
+	}
+	if value == nil {
+		if n.Attributes != nil {
+			delete(n.Attributes, name)
+		}
+		syncDerivedAttributes(n, name, true)
+		return true
+	}
+	if n.Attributes == nil {
+		n.Attributes = make(map[string]string)
+	}
+	n.Attributes[name] = *value
+	syncDerivedAttributes(n, name, false)
+	return true
+}
+
+// ScrollPosition returns the last ScrollToOp position recorded for nodeID.
+func (s *Store) ScrollPosition(nodeID fyrebridge.NodeID) (ScrollPosition, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pos, ok := s.scrollPositions[nodeID]
+	return pos, ok
+}
+
+// ConsumePendingDocScroll returns and clears any pending document-level ScrollToOp.
+func (s *Store) ConsumePendingDocScroll() (ScrollPosition, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingDocScroll == nil {
+		return ScrollPosition{}, false
+	}
+	pos := *s.pendingDocScroll
+	s.pendingDocScroll = nil
+	return pos, true
+}
+
+// ConsumePendingScrollIntoView returns and clears any pending ScrollIntoViewOp.
+func (s *Store) ConsumePendingScrollIntoView() (PendingScrollIntoView, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingScrollIntoView == nil {
+		return PendingScrollIntoView{}, false
+	}
+	req := *s.pendingScrollIntoView
+	s.pendingScrollIntoView = nil
+	return req, true
+}
+
+// ShrinkIfNeeded compacts internal O(1) index maps and clears detached staging
+// buffers to reclaim memory during memory-pressure notifications.
+func (s *Store) ShrinkIfNeeded() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	compactedNodes := make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode, len(s.nodesByID))
+	for k, v := range s.nodesByID {
+		compactedNodes[k] = v
+	}
+	s.nodesByID = compactedNodes
+
+	compactedParents := make(map[fyrebridge.NodeID]fyrebridge.NodeID, len(s.parentByID))
+	for k, v := range s.parentByID {
+		compactedParents[k] = v
+	}
+	s.parentByID = compactedParents
+
+	if len(s.detached) == 0 {
+		s.detached = make(map[fyrebridge.NodeID]*fyrebridge.SubtreeNode)
+	}
+	if len(s.scrollPositions) == 0 {
+		s.scrollPositions = make(map[fyrebridge.NodeID]ScrollPosition)
+	}
+	if cap(s.commitDiagnostics) > len(s.commitDiagnostics)*2+16 {
+		s.commitDiagnostics = append([]fyrebridge.Diagnostic(nil), s.commitDiagnostics...)
+	}
+	if cap(s.renderDiagnostics) > len(s.renderDiagnostics)*2+16 {
+		s.renderDiagnostics = append([]fyrebridge.Diagnostic(nil), s.renderDiagnostics...)
+	}
 }
 
 func (s *Store) lookupNodeLocked(id fyrebridge.NodeID) *fyrebridge.SubtreeNode {

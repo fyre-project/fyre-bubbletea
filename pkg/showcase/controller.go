@@ -21,7 +21,7 @@ type BenchmarkResult struct {
 	OpsPerSec float64
 }
 
-// ShowcaseController wires all 14 showcase routes, VSS stylesheets, live
+// ShowcaseController wires all 16 showcase routes, VSS stylesheets, live
 // interactive handlers, and dialog responses onto a LocalVMLMockHost + Engine.
 type ShowcaseController struct {
 	Host    *fyrebridge.LocalVMLMockHost
@@ -454,7 +454,37 @@ func (c *ShowcaseController) handleActivate(domID string, _ *fyrebridge.SubtreeN
 		c.mu.Unlock()
 		_ = c.Engine.Reload(c.Session.ID)
 
-	// 10. /animations — toggle reduced motion
+	// 10. /media — toggle halfblock <-> ascii raster mode
+	case "media-toggle-mode":
+		c.mu.Lock()
+		if c.state.MediaMode == "ascii" {
+			c.state.MediaMode = "halfblock"
+		} else {
+			c.state.MediaMode = "ascii"
+		}
+		c.mu.Unlock()
+		_ = c.Engine.Reload(c.Session.ID)
+
+	// 11. /indicators — simulate load spike / normalize
+	case "ind-pulse":
+		c.mu.Lock()
+		c.state.IndicatorCPU = 94
+		c.state.IndicatorMem = 86
+		c.state.IndicatorNet = 91
+		c.state.IndicatorStatus = "Load spike detected — CPU 94%, autoscaler warming"
+		c.mu.Unlock()
+		_ = c.Engine.Reload(c.Session.ID)
+	case "ind-reset":
+		def := DefaultShowcaseState()
+		c.mu.Lock()
+		c.state.IndicatorCPU = def.IndicatorCPU
+		c.state.IndicatorMem = def.IndicatorMem
+		c.state.IndicatorNet = def.IndicatorNet
+		c.state.IndicatorStatus = def.IndicatorStatus
+		c.mu.Unlock()
+		_ = c.Engine.Reload(c.Session.ID)
+
+	// 12. /animations — toggle reduced motion
 	case "anim-toggle-reduced":
 		p := c.Engine.Profile()
 		p.ReducedMotion = !p.ReducedMotion
@@ -628,6 +658,27 @@ func (c *ShowcaseController) handleControlEdit(domID string, state fyrebridge.Co
 			c.mu.Lock()
 			c.state.ActiveTab = state.Selection[0]
 			c.mu.Unlock()
+		}
+
+	// /indicators
+	case "ind-switch":
+		c.mu.Lock()
+		c.state.IndicatorAlertSwitch = state.Bool
+		if state.Bool {
+			c.state.IndicatorStatus = "Live alert monitoring enabled"
+		} else {
+			c.state.IndicatorStatus = "Live alert monitoring paused"
+		}
+		c.mu.Unlock()
+		if el := c.Session.Store.FindByAttrID("ind-live-status"); el != nil {
+			if tid := firstTextChildID(el); tid != 0 {
+				c.mu.Lock()
+				msg := c.state.IndicatorStatus
+				c.mu.Unlock()
+				_, _ = c.Host.EmitOps(c.Session.ID, []fyrebridge.RenderOp{
+					fyrebridge.SetTextOp{NodeID: tid, Text: msg},
+				})
+			}
 		}
 	}
 	c.notifyUpdate()

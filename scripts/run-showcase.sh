@@ -13,7 +13,7 @@ Usage: $(basename "$0") <command> [args...]
 Commands:
   test                         Run go vet and full go test -race ./...
   build                        Build ./cmd/fyre-bubbletea to ./bin/fyre-bubbletea
-  run [--route /path] [...]    Launch the interactive 14-screen Bubble Tea v2 showcase
+  run [--route /path] [...]    Launch the interactive 16-screen Bubble Tea v2 showcase
   dump [--route /path] [...]   Render a deterministic headless frame to stdout
                                (supports --cols, --rows, --ansi, --target desktop|narrow|ssh|mono|light)
 EOF

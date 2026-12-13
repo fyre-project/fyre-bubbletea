@@ -1,6 +1,7 @@
 package showcase
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -41,19 +42,20 @@ type routeRowRect struct {
 	routeIdx int
 }
 
-// AppModel is the interactive Bubble Tea v2 shell for the 14-screen Fyre showcase.
+// AppModel is the interactive Bubble Tea v2 shell for the 16-screen Fyre showcase.
 type AppModel struct {
-	Controller    *ShowcaseController
-	routes        []ShowcaseRoute
-	selectedIdx   int
-	pane          focusPane
-	width         int
-	height        int
-	tick          int
-	inspectorOpen bool
-	inspectorTab  int // 0=VML, 1=bubbletea.vss, 2=tokens.vss
-	inspectorOff  int
-	lastRender    fyrebubbletea.RenderResult
+	Controller           *ShowcaseController
+	routes               []ShowcaseRoute
+	selectedIdx          int
+	pane                 focusPane
+	width                int
+	height               int
+	tick                 int
+	inspectorOpen        bool
+	inspectorTab         int // 0=VML, 1=bubbletea.vss, 2=tokens.vss
+	inspectorOff         int
+	inspectorCopiedUntil int
+	lastRender           fyrebubbletea.RenderResult
 
 	// Exact cell-space layout geometry populated on every render for mouse hit testing.
 	sidebarRect         uiRect
@@ -67,6 +69,7 @@ type AppModel struct {
 	hasScrollIndicator  bool
 	inspectorRect       uiRect
 	inspectorTabRects   []uiRect
+	inspectorCopyRect   uiRect
 	inspectorCloseRect  uiRect
 	footerRect          uiRect
 }
@@ -97,12 +100,12 @@ func NewAppModel(ctrl *ShowcaseController, initialRoute string, cols, rows int) 
 	}
 }
 
-// Init starts the animation tick loop for live spinners & phase animators.
+// Init starts the animation tick loop and queries terminal background color (OSC-11).
 func (m *AppModel) Init() tea.Cmd {
-	return tickCmd()
+	return tea.Batch(tickCmd(), tea.RequestBackgroundColor)
 }
 
-// Update handles Bubble Tea v2 terminal resize, ticks, keyboard, and mouse input.
+// Update handles Bubble Tea v2 terminal resize, env queries, ticks, paste, keyboard, and mouse input.
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -115,6 +118,15 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncViewportProfile()
 		return m, nil
 
+	case tea.BackgroundColorMsg, tea.ColorProfileMsg, tea.KeyboardEnhancementsMsg:
+		if m.Controller != nil && m.Controller.Engine != nil {
+			cur := m.Controller.Engine.Profile()
+			if next, changed := fyrebubbletea.ApplyTerminalMessage(cur, msg); changed {
+				_ = m.Controller.Engine.SyncClientProfile(next)
+			}
+		}
+		return m, nil
+
 	case tickMsg:
 		m.tick++
 		return m, tickCmd()
@@ -122,8 +134,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return m.handleKeyPress(msg)
 
+	case tea.PasteMsg:
+		return m.handlePaste(msg)
+
 	case tea.MouseClickMsg:
 		return m.handleMouseClick(msg)
+
+	case tea.MouseMotionMsg:
+		return m.handleMouseMotion(msg)
 
 	case tea.MouseWheelMsg:
 		return m.handleMouseWheel(msg)
@@ -202,6 +220,8 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "3":
 			m.inspectorTab = 2
 			m.inspectorOff = 0
+		case "c":
+			m.copyInspectorSource()
 		case "left", "h":
 			m.inspectorTab = (m.inspectorTab + 2) % 3
 			m.inspectorOff = 0
@@ -363,6 +383,10 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 				return m, nil
 			}
 		}
+		if m.inspectorCopyRect.contains(mx, my) {
+			m.copyInspectorSource()
+			return m, nil
+		}
 		if m.inspectorCloseRect.contains(mx, my) || !m.inspectorRect.contains(mx, my) {
 			m.inspectorOpen = false
 			m.inspectorOff = 0
@@ -439,6 +463,73 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 	return m, nil
 }
 
+func (m *AppModel) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
+	if m.Controller == nil || m.Controller.Engine == nil || m.Controller.Session == nil {
+		return m, nil
+	}
+	if m.inspectorOpen {
+		return m, nil
+	}
+	mouse := msg.Mouse()
+	mx, my := mouse.X, mouse.Y
+	var hoveredID fyrebridge.NodeID
+	if m.canvasRect.contains(mx, my) {
+		cx := mx - m.canvasOriginX
+		cy := my - m.canvasOriginY
+		if hit, ok := m.lastRender.HitTest(cx, cy); ok && hit.NodeID != 0 {
+			hoveredID = hit.NodeID
+		}
+	}
+	_ = m.Controller.Engine.SetHover(m.Controller.Session.ID, hoveredID)
+	return m, nil
+}
+
+func (m *AppModel) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if m.Controller == nil || m.Controller.Session == nil || msg.Content == "" {
+		return m, nil
+	}
+	sess := m.Controller.Session
+	if dlg := sess.ActiveDialog(); dlg != nil {
+		if dlg.Kind == fyrebridge.DialogPrompt {
+			sess.SetDialogPromptValue(sess.DialogPromptValue() + msg.Content)
+		}
+		return m, nil
+	}
+	if m.pane == paneCanvas && !m.inspectorOpen {
+		_ = m.Controller.Engine.DispatchPaste(sess.ID, msg.Content)
+	}
+	return m, nil
+}
+
+func (m *AppModel) activeInspectorSource() string {
+	switch m.inspectorTab {
+	case 1:
+		return VSSFixtures.BubbleTeaVSS
+	case 2:
+		return VSSFixtures.TokensVSS
+	default:
+		if m.Controller != nil {
+			return m.Controller.CurrentVML()
+		}
+		return ""
+	}
+}
+
+func (m *AppModel) copyInspectorSource() {
+	if m.Controller == nil || m.Controller.Engine == nil {
+		return
+	}
+	src := m.activeInspectorSource()
+	payload, err := json.Marshal(struct {
+		Text string `json:"text"`
+	}{Text: src})
+	if err != nil {
+		return
+	}
+	_, _ = m.Controller.Engine.InvokeCapability("clipboard", "write", string(payload))
+	m.inspectorCopiedUntil = m.tick + 15
+}
+
 func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	if m.Controller == nil {
 		return m, nil
@@ -510,7 +601,7 @@ func (m *AppModel) View() tea.View {
 	content := m.RenderViewString(m.width, m.height)
 	v := tea.NewView(content)
 	v.AltScreen = true
-	v.MouseMode = tea.MouseModeCellMotion
+	v.MouseMode = tea.MouseModeAllMotion
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.routes) {
 		v.WindowTitle = "Fyre Bubble Tea — " + m.routes[m.selectedIdx].Title
 	}
@@ -559,14 +650,13 @@ func (m *AppModel) RenderViewString(width, height int) string {
 	m.hasScrollIndicator = false
 	m.inspectorRect = uiRect{}
 	m.inspectorTabRects = nil
+	m.inspectorCopyRect = uiRect{}
 	m.inspectorCloseRect = uiRect{}
 	m.footerRect = uiRect{}
 
 	// Compact responsive mode when terminal width < 90 cols (including < 85).
 	useSidebar := width >= 90
-
-	footer := m.renderFooter(width, useSidebar, pal)
-	footerH := lipgloss.Height(footer)
+	const footerH = 1
 
 	var body string
 	if useSidebar {
@@ -624,11 +714,12 @@ func (m *AppModel) RenderViewString(width, height int) string {
 		body = lipgloss.JoinVertical(lipgloss.Left, topBar, canvas)
 	}
 
-	m.footerRect = uiRect{X: 0, Y: lipgloss.Height(body), W: lipgloss.Width(footer), H: footerH}
+	footer := m.renderFooter(width, useSidebar, pal)
+	m.footerRect = uiRect{X: 0, Y: lipgloss.Height(body), W: lipgloss.Width(footer), H: lipgloss.Height(footer)}
 	frame := lipgloss.JoinVertical(lipgloss.Left, body, footer)
 
 	if m.inspectorOpen {
-		insp, localTabs, localClose := m.renderSourceInspector(width, height, pal)
+		insp, localTabs, localCopy, localClose := m.renderSourceInspector(width, height, pal)
 		ow, oh := lipgloss.Size(insp)
 		x := (width - ow) / 2
 		if x < 0 {
@@ -642,6 +733,9 @@ func (m *AppModel) RenderViewString(width, height int) string {
 		m.inspectorTabRects = make([]uiRect, len(localTabs))
 		for i, tr := range localTabs {
 			m.inspectorTabRects[i] = uiRect{X: x + tr.X, Y: y + tr.Y, W: tr.W, H: tr.H}
+		}
+		if localCopy.W > 0 {
+			m.inspectorCopyRect = uiRect{X: x + localCopy.X, Y: y + localCopy.Y, W: localCopy.W, H: localCopy.H}
 		}
 		if localClose.W > 0 {
 			m.inspectorCloseRect = uiRect{X: x + localClose.X, Y: y + localClose.Y, W: localClose.W, H: localClose.H}
@@ -962,6 +1056,15 @@ func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string
 	var hints string
 	if wide {
 		hints = fmt.Sprintf("[%s]  Click/↑↓ nav · Tab focus · Enter · i src · r reload · [/] route · q quit", paneBadge)
+		if len(m.lastRender.LiveAnnouncements) > 0 {
+			ann := m.lastRender.LiveAnnouncements[len(m.lastRender.LiveAnnouncements)-1].Text
+			if ann != "" {
+				cand := hints + "  │  " + ann
+				if lipgloss.Width(cand) <= width-2 {
+					hints = cand
+				}
+			}
+		}
 	} else {
 		hints = fmt.Sprintf("[%s] Click · [/] route · Tab · Enter · i src · q quit", paneBadge)
 	}
@@ -974,7 +1077,7 @@ func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string
 	return st.Render(hints)
 }
 
-func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) (string, []uiRect, uiRect) {
+func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) (string, []uiRect, uiRect, uiRect) {
 	boxW := width - 8
 	if boxW > 104 {
 		boxW = 104
@@ -1004,9 +1107,29 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 		}
 		tabs = append(tabs, st.Render(name))
 	}
-	tabBar := lipgloss.JoinHorizontal(lipgloss.Top, tabs...)
+
+	copyLabel := "[Copy]"
+	copyStyle := lipgloss.NewStyle().Bold(true).Padding(0, 1)
+	if m.tick < m.inspectorCopiedUntil {
+		copyLabel = "[Copied!]"
+		if pal.mono {
+			copyStyle = copyStyle.Reverse(true)
+		} else {
+			copyStyle = copyStyle.Foreground(lipgloss.Color("#042F2E")).Background(lipgloss.Color(pal.success))
+		}
+	} else if pal.mono {
+		copyStyle = copyStyle.Underline(true)
+	} else {
+		copyStyle = copyStyle.Foreground(lipgloss.Color(pal.accent))
+	}
+	copyBtn := copyStyle.Render(copyLabel)
+
+	tabsJoined := lipgloss.JoinHorizontal(lipgloss.Top, tabs...)
+	copyGap := 2
+	tabBar := tabsJoined + strings.Repeat(" ", copyGap) + copyBtn
+
 	titlePart := pal.fgStyle(pal.accent).Bold(true).Render("Source Inspector")
-	closeText := "  (Click/1-3 tabs · wheel/↑↓ scroll · i/Esc close)"
+	closeText := "  (1-3 tabs · c Copy · wheel/↑↓ scroll · i/Esc close)"
 	if lipgloss.Width(titlePart)+len(closeText) > innerW {
 		closeText = "  [Esc/Click close]"
 	}
@@ -1030,16 +1153,10 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 		localTabs = append(localTabs, uiRect{X: tx, Y: tabY, W: tw, H: th})
 		tx += tw
 	}
+	cw, ch := lipgloss.Size(copyBtn)
+	localCopy := uiRect{X: tx + copyGap, Y: tabY, W: cw, H: ch}
 
-	var src string
-	switch m.inspectorTab {
-	case 1:
-		src = VSSFixtures.BubbleTeaVSS
-	case 2:
-		src = VSSFixtures.TokensVSS
-	default:
-		src = m.Controller.CurrentVML()
-	}
+	src := m.activeInspectorSource()
 
 	rawLines := strings.Split(strings.TrimRight(src, "\n"), "\n")
 	if m.inspectorOff >= len(rawLines) {
@@ -1050,6 +1167,7 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 		end = len(rawLines)
 	}
 
+	isVSS := m.inspectorTab != 0
 	numbered := make([]string, 0, end-m.inspectorOff)
 	for i := m.inspectorOff; i < end; i++ {
 		num := pal.fgStyle(pal.muted).Faint(true).Render(fmt.Sprintf("%3d │ ", i+1))
@@ -1058,7 +1176,15 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 		if len([]rune(code)) > maxCodeW {
 			code = string([]rune(code)[:maxCodeW-1]) + "…"
 		}
-		numbered = append(numbered, num+pal.fgStyle(pal.fg).Render(code))
+		var highlighted string
+		if pal.mono {
+			highlighted = code
+		} else if isVSS {
+			highlighted = highlightVSSLine(code, pal)
+		} else {
+			highlighted = highlightVMLLine(code, pal)
+		}
+		numbered = append(numbered, num+highlighted)
 	}
 
 	body := lipgloss.JoinVertical(lipgloss.Left,
@@ -1076,5 +1202,128 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	if !pal.mono {
 		box = box.BorderForeground(lipgloss.Color(pal.focus)).Background(lipgloss.Color(pal.bg))
 	}
-	return box.Render(body), localTabs, localClose
+	return box.Render(body), localTabs, localCopy, localClose
+}
+
+func highlightVMLLine(line string, pal uiShellPalette) string {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "<!--") || strings.HasPrefix(trimmed, "<!doctype") || strings.HasPrefix(trimmed, "<!DOCTYPE") {
+		return pal.fgStyle(pal.muted).Italic(true).Render(line)
+	}
+	tagStyle := pal.fgStyle(pal.info).Bold(true)
+	attrStyle := pal.fgStyle(pal.warning)
+	strStyle := pal.fgStyle(pal.success)
+	punctStyle := pal.fgStyle(pal.muted)
+	textStyle := pal.fgStyle(pal.fg)
+
+	var sb strings.Builder
+	i := 0
+	for i < len(line) {
+		if line[i] == '<' {
+			end := strings.IndexByte(line[i:], '>')
+			if end < 0 {
+				sb.WriteString(tagStyle.Render(line[i:]))
+				break
+			}
+			tagBody := line[i : i+end+1]
+			sb.WriteString(highlightVMLTag(tagBody, tagStyle, attrStyle, strStyle, punctStyle))
+			i += end + 1
+			continue
+		}
+		next := strings.IndexByte(line[i:], '<')
+		if next < 0 {
+			sb.WriteString(textStyle.Render(line[i:]))
+			break
+		}
+		sb.WriteString(textStyle.Render(line[i : i+next]))
+		i += next
+	}
+	return sb.String()
+}
+
+func highlightVMLTag(tag string, tagStyle, attrStyle, strStyle, punctStyle lipgloss.Style) string {
+	var sb strings.Builder
+	i := 0
+	// Leading `<` or `</`
+	if strings.HasPrefix(tag, "</") {
+		sb.WriteString(punctStyle.Render("</"))
+		i = 2
+	} else if strings.HasPrefix(tag, "<") {
+		sb.WriteString(punctStyle.Render("<"))
+		i = 1
+	}
+	// Tag name
+	start := i
+	for i < len(tag) && tag[i] != ' ' && tag[i] != '>' && tag[i] != '/' && tag[i] != '\t' {
+		i++
+	}
+	if i > start {
+		sb.WriteString(tagStyle.Render(tag[start:i]))
+	}
+	// Attributes & closing bracket
+	for i < len(tag) {
+		ch := tag[i]
+		if ch == '>' || (ch == '/' && i+1 < len(tag) && tag[i+1] == '>') {
+			sb.WriteString(punctStyle.Render(tag[i:]))
+			break
+		}
+		if ch == '"' || ch == '\'' {
+			q := ch
+			j := i + 1
+			for j < len(tag) && tag[j] != q {
+				j++
+			}
+			if j < len(tag) {
+				j++
+			}
+			sb.WriteString(strStyle.Render(tag[i:j]))
+			i = j
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '=' {
+			sb.WriteString(punctStyle.Render(string(ch)))
+			i++
+			continue
+		}
+		// Attribute name
+		j := i
+		for j < len(tag) && tag[j] != '=' && tag[j] != ' ' && tag[j] != '>' && tag[j] != '/' {
+			j++
+		}
+		sb.WriteString(attrStyle.Render(tag[i:j]))
+		i = j
+	}
+	return sb.String()
+}
+
+func highlightVSSLine(line string, pal uiShellPalette) string {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "//") {
+		return pal.fgStyle(pal.muted).Italic(true).Render(line)
+	}
+	atStyle := pal.fgStyle(pal.accent).Bold(true)
+	selStyle := pal.fgStyle(pal.info).Bold(true)
+	varStyle := pal.fgStyle(pal.warning)
+	strStyle := pal.fgStyle(pal.success)
+	textStyle := pal.fgStyle(pal.fg)
+
+	if strings.HasPrefix(trimmed, "@") {
+		return atStyle.Render(line)
+	}
+	if strings.HasPrefix(trimmed, "--") {
+		if colon := strings.IndexByte(line, ':'); colon > 0 {
+			return varStyle.Render(line[:colon]) + textStyle.Render(":") + strStyle.Render(line[colon+1:])
+		}
+		return varStyle.Render(line)
+	}
+	if strings.HasSuffix(trimmed, "{") {
+		return selStyle.Render(line)
+	}
+	if openP := strings.IndexByte(line, '('); openP > 0 {
+		closeP := strings.LastIndexByte(line, ')')
+		if closeP > openP {
+			return selStyle.Render(line[:openP]) + textStyle.Render("(") + strStyle.Render(line[openP+1:closeP]) + textStyle.Render(line[closeP:])
+		}
+	}
+	return textStyle.Render(line)
 }

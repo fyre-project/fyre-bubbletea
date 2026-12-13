@@ -1,11 +1,11 @@
-// Package showcase implements the 14-screen interactive Fyre Bubble Tea v2
+// Package showcase implements the 16-screen interactive Fyre Bubble Tea v2
 // showcase, VSS 1.0 Core stylesheet fixtures, reactive mock controller, and
 // native Bubble Tea v2 TUI shell.
 package showcase
 
 import "dev.fyre.bubbletea/pkg/fyrebridge"
 
-// ShowcaseRoute describes one of the 14 interactive showcase screens.
+// ShowcaseRoute describes one of the 16 interactive showcase screens.
 type ShowcaseRoute struct {
 	Path        string
 	Title       string
@@ -14,7 +14,7 @@ type ShowcaseRoute struct {
 	Description string
 }
 
-// Routes returns the ordered 14-screen showcase catalog.
+// Routes returns the ordered 16-screen showcase catalog matching Fyre SwiftUI parity.
 func Routes() []ShowcaseRoute {
 	return []ShowcaseRoute{
 		{
@@ -75,10 +75,24 @@ func Routes() []ShowcaseRoute {
 		},
 		{
 			Path:        "/charts",
-			Title:       "Data Visualization",
+			Title:       "Data Visualization & Canvas",
 			ShortTitle:  "Charts",
 			Category:    "Data",
-			Description: "Bubbles Progress bars, Unicode Sparklines & labeled BarCharts.",
+			Description: "Progress bars, Sparklines, BarCharts & Braille/HalfBlock Canvas.",
+		},
+		{
+			Path:        "/media",
+			Title:       "Media & System Icons",
+			ShortTitle:  "Media",
+			Category:    "Media",
+			Description: "AsyncImage half-block/ASCII rasterization, Image system icons & Labels.",
+		},
+		{
+			Path:        "/indicators",
+			Title:       "Indicators & Status",
+			ShortTitle:  "Indicators",
+			Category:    "UI",
+			Description: "LineGauges, Progress, Spinners, Badges, Switch & aria-live status.",
 		},
 		{
 			Path:        "/animations",

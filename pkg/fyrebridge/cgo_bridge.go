@@ -179,6 +179,87 @@ void fyre_host_set_dialect_capabilities(
     bool has_probe,
     uintptr_t probe_handle
 );
+
+crane_mock_status fyre_wire_to_json(
+    uint32_t kind,
+    const uint8_t *wire_ptr, size_t wire_len,
+    crane_owned_bytes_t *out_json
+);
+
+crane_mock_status fyre_host_register_dialect_manifest(
+    crane_mock_host_t *host,
+    const uint8_t *manifest_ptr, size_t manifest_len
+);
+
+void fyre_host_set_capability_hook(crane_mock_host_t *host, uintptr_t hook_handle);
+
+crane_mock_status fyre_host_invoke_capability(
+    crane_mock_host_t *host,
+    const uint8_t *cap_ptr, size_t cap_len,
+    const uint8_t *meth_ptr, size_t meth_len,
+    const uint8_t *pay_ptr, size_t pay_len,
+    crane_owned_bytes_t *out_result_json
+);
+
+void fyre_host_set_native_function_hook(crane_mock_host_t *host, uintptr_t hook_handle);
+
+crane_mock_status fyre_host_invoke_native_function(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    const uint8_t *fn_ptr, size_t fn_len,
+    const uint8_t *arg_ptr, size_t arg_len,
+    crane_owned_bytes_t *out_result_json
+);
+
+crane_mock_status fyre_host_start_devtools(
+    crane_mock_host_t *host,
+    const uint8_t *opts_ptr, size_t opts_len,
+    crane_owned_bytes_t *out_info_wire
+);
+
+void fyre_host_register_capability_id(
+    crane_mock_host_t *host,
+    const uint8_t *id_ptr, size_t id_len
+);
+
+void fyre_host_unregister_capability_id(
+    crane_mock_host_t *host,
+    const uint8_t *id_ptr, size_t id_len
+);
+
+void fyre_host_set_network_reachability(
+    crane_mock_host_t *host,
+    const uint8_t *wire_ptr, size_t wire_len
+);
+
+void fyre_host_set_preferences(
+    crane_mock_host_t *host,
+    const uint8_t *wire_ptr, size_t wire_len
+);
+
+void fyre_host_emit_console(
+    crane_mock_host_t *host,
+    uint8_t level,
+    const uint8_t *msg_ptr, size_t msg_len
+);
+
+void fyre_host_emit_navigation(
+    crane_mock_host_t *host,
+    const uint8_t *nav_ptr, size_t nav_len
+);
+
+void fyre_geometry_update_node(
+    crane_geometry_t *g,
+    crane_node_id node_id,
+    crane_rect_t frame,
+    bool is_rendered,
+    int64_t z_order,
+    bool has_scroll,
+    crane_scroll_metrics_t scroll,
+    bool has_rendered_text,
+    const uint8_t *txt_ptr, size_t txt_len
+);
 */
 import "C"
 
@@ -194,6 +275,8 @@ type (
 	cgoSupportsProbeFunc    func(stmt string) bool
 	cgoInputHookCallback    func(tabID TabID, inputWire []byte)
 	cgoDialogHookCallback   func(requestID uint64, responseWire []byte)
+	cgoCapabilityCallback   func(capID, method, payloadJSON string) string
+	cgoNativeFuncCallback   func(tabID TabID, nodeID NodeID, fnName, argJSON string) string
 )
 
 func bytesArg(b []byte) (*C.uint8_t, C.size_t) {
@@ -329,6 +412,60 @@ func goCraneOnDialog(handle C.uintptr_t, requestID C.uint64_t, ptr *C.uint8_t, n
 		return
 	}
 	cb(uint64(requestID), borrowedBytesToGo(ptr, n))
+}
+
+//export goCraneInvokeCapability
+func goCraneInvokeCapability(
+	handle C.uintptr_t,
+	capPtr *C.uint8_t, capLen C.size_t,
+	methPtr *C.uint8_t, methLen C.size_t,
+	payPtr *C.uint8_t, payLen C.size_t,
+) C.crane_owned_bytes_t {
+	if handle == 0 {
+		return C.crane_owned_bytes_t{}
+	}
+	cb, ok := cgo.Handle(handle).Value().(cgoCapabilityCallback)
+	if !ok || cb == nil {
+		return C.crane_owned_bytes_t{}
+	}
+	res := cb(
+		borrowedBytesToString(capPtr, capLen),
+		borrowedBytesToString(methPtr, methLen),
+		borrowedBytesToString(payPtr, payLen),
+	)
+	if len(res) == 0 {
+		return C.crane_owned_bytes_t{}
+	}
+	p, l := stringArg(res)
+	return C.fyre_alloc_and_copy(p, l)
+}
+
+//export goCraneInvokeNativeFunction
+func goCraneInvokeNativeFunction(
+	handle C.uintptr_t,
+	tabID C.uint64_t,
+	nodeID C.uint64_t,
+	fnPtr *C.uint8_t, fnLen C.size_t,
+	argPtr *C.uint8_t, argLen C.size_t,
+) C.crane_owned_bytes_t {
+	if handle == 0 {
+		return C.crane_owned_bytes_t{}
+	}
+	cb, ok := cgo.Handle(handle).Value().(cgoNativeFuncCallback)
+	if !ok || cb == nil {
+		return C.crane_owned_bytes_t{}
+	}
+	res := cb(
+		TabID(tabID),
+		NodeID(nodeID),
+		borrowedBytesToString(fnPtr, fnLen),
+		borrowedBytesToString(argPtr, argLen),
+	)
+	if len(res) == 0 {
+		return C.crane_owned_bytes_t{}
+	}
+	p, l := stringArg(res)
+	return C.fyre_alloc_and_copy(p, l)
 }
 
 // ---- Stateless Engine Wrappers ----
@@ -503,9 +640,21 @@ const (
 )
 
 const (
-	craneQueryTabTree          uint32 = C.CRANE_QUERY_TAB_TREE
-	craneQueryTabHistory       uint32 = C.CRANE_QUERY_TAB_HISTORY
-	craneQueryLastAcceptHeader uint32 = C.CRANE_QUERY_LAST_ACCEPT_HEADER
+	craneQuerySummary              uint32 = C.CRANE_QUERY_SUMMARY
+	craneQueryOpenTabs             uint32 = C.CRANE_QUERY_OPEN_TABS
+	craneQueryTabTree              uint32 = C.CRANE_QUERY_TAB_TREE
+	craneQueryTabHistory           uint32 = C.CRANE_QUERY_TAB_HISTORY
+	craneQueryLastAcceptHeader     uint32 = C.CRANE_QUERY_LAST_ACCEPT_HEADER
+	craneQueryRecordedInputs       uint32 = C.CRANE_QUERY_RECORDED_INPUTS
+	craneQueryRecordedNavs         uint32 = C.CRANE_QUERY_RECORDED_NAVS
+	craneQueryRecordedDialogs      uint32 = C.CRANE_QUERY_RECORDED_DIALOGS
+	craneQueryRecordedProfiles     uint32 = C.CRANE_QUERY_RECORDED_PROFILES
+	craneQueryRecordedReachability uint32 = C.CRANE_QUERY_RECORDED_REACHABILITY
+	craneQueryRecordedPrefs        uint32 = C.CRANE_QUERY_RECORDED_PREFS
+	craneQueryRecordedMemory       uint32 = C.CRANE_QUERY_RECORDED_MEMORY
+	craneQueryCapabilityIDs        uint32 = C.CRANE_QUERY_CAPABILITY_IDS
+	craneQueryDialectManifest      uint32 = C.CRANE_QUERY_DIALECT_MANIFEST
+	craneQueryDevToolsInfo         uint32 = C.CRANE_QUERY_DEVTOOLS_INFO
 )
 
 func craneHostCreate(mode uint32, dialect string, onEvent cgoEventCallback) (craneHostPtr, cgo.Handle) {
@@ -638,11 +787,15 @@ func craneHostAllocateNodeIDs(host craneHostPtr, tabID TabID, count uint64) (Nod
 }
 
 func craneHostEmitOps(host craneHostPtr, tabID TabID, ops []wireRenderOp) ([]byte, C.crane_mock_status) {
+	return craneHostEmitOpsEx(host, tabID, ops, false, 0)
+}
+
+func craneHostEmitOpsEx(host craneHostPtr, tabID TabID, ops []wireRenderOp, hasSeq bool, seq uint64) ([]byte, C.crane_mock_status) {
 	enc := newWireEncoder(256)
 	enc.writeOpsList(ops)
 	p, l := bytesArg(enc.bytes())
 	var out C.crane_owned_bytes_t
-	st := C.fyre_host_emit_ops(host, C.crane_tab_id(tabID), p, l, C.bool(false), 0, &out)
+	st := C.fyre_host_emit_ops(host, C.crane_tab_id(tabID), p, l, C.bool(hasSeq), C.uint64_t(seq), &out)
 	if st != C.CRANE_MOCK_OK {
 		C.crane_bytes_free(out)
 		return nil, st
@@ -698,4 +851,296 @@ func craneHostQuery(host craneHostPtr, kind uint32, tabID TabID) ([]byte, C.cran
 		return nil, st
 	}
 	return ownedBytesToGo(out), st
+}
+
+// WireToJSON formats a `FYRE_WIRE_V1` payload into human-readable JSON via
+// `crane_wire_to_json` (supports WireKindSubtreeNode..WireKindDialectManifest).
+func WireToJSON(kind uint32, wire []byte) (string, bool) {
+	p, l := bytesArg(wire)
+	var out C.crane_owned_bytes_t
+	st := C.fyre_wire_to_json(C.uint32_t(kind), p, l, &out)
+	if st != C.CRANE_MOCK_OK {
+		C.crane_bytes_free(out)
+		return "", false
+	}
+	return ownedBytesToString(out), true
+}
+
+// CraneMockVersion returns the linked Zig `crane-mock` static library version (e.g. "0.2.0").
+func CraneMockVersion() string {
+	return craneMockVersion()
+}
+
+// ---- v0.2.0 Host Wrappers (Manifest, Capabilities, Native Functions, DevTools, Maintenance) ----
+
+func craneHostRegisterDialectManifest(host craneHostPtr, manifest DialectManifest) C.crane_mock_status {
+	raw := EncodeDialectManifest(manifest)
+	p, l := bytesArg(raw)
+	return C.fyre_host_register_dialect_manifest(host, p, l)
+}
+
+func craneHostSetCapabilityHook(host craneHostPtr, hook cgoCapabilityCallback) {
+	if hook == nil {
+		C.fyre_host_set_capability_hook(host, 0)
+		return
+	}
+	h := cgo.NewHandle(hook)
+	C.fyre_host_set_capability_hook(host, C.uintptr_t(h))
+}
+
+func craneHostInvokeCapability(host craneHostPtr, capID, method, payloadJSON string) (string, C.crane_mock_status) {
+	cp, cl := stringArg(capID)
+	mp, ml := stringArg(method)
+	pp, pl := stringArg(payloadJSON)
+	var out C.crane_owned_bytes_t
+	st := C.fyre_host_invoke_capability(host, cp, cl, mp, ml, pp, pl, &out)
+	if st != C.CRANE_MOCK_OK {
+		C.crane_bytes_free(out)
+		return "", st
+	}
+	return ownedBytesToString(out), st
+}
+
+func craneHostSetNativeFunctionHook(host craneHostPtr, hook cgoNativeFuncCallback) {
+	if hook == nil {
+		C.fyre_host_set_native_function_hook(host, 0)
+		return
+	}
+	h := cgo.NewHandle(hook)
+	C.fyre_host_set_native_function_hook(host, C.uintptr_t(h))
+}
+
+func craneHostInvokeNativeFunction(host craneHostPtr, tabID TabID, nodeID NodeID, fnName, argJSON string) (string, C.crane_mock_status) {
+	fp, fl := stringArg(fnName)
+	ap, al := stringArg(argJSON)
+	var out C.crane_owned_bytes_t
+	st := C.fyre_host_invoke_native_function(host, C.crane_tab_id(tabID), C.crane_node_id(nodeID), fp, fl, ap, al, &out)
+	if st != C.CRANE_MOCK_OK {
+		C.crane_bytes_free(out)
+		return "", st
+	}
+	return ownedBytesToString(out), st
+}
+
+func craneHostStartDevTools(host craneHostPtr, opts DevToolsOptions) (DevToolsInfo, C.crane_mock_status) {
+	enc := newWireEncoder(64)
+	enc.writeDevToolsOptions(opts)
+	p, l := bytesArg(enc.bytes())
+	var out C.crane_owned_bytes_t
+	st := C.fyre_host_start_devtools(host, p, l, &out)
+	if st != C.CRANE_MOCK_OK {
+		C.crane_bytes_free(out)
+		return DevToolsInfo{}, st
+	}
+	raw := ownedBytesToGo(out)
+	info, err := newWireDecoder(raw).readDevToolsInfo()
+	if err != nil {
+		return DevToolsInfo{}, C.CRANE_MOCK_ERR_PARSE_FAILED
+	}
+	return info, st
+}
+
+func craneHostStopDevTools(host craneHostPtr) {
+	C.crane_mock_host_stop_devtools(host)
+}
+
+func craneHostRequestResync(host craneHostPtr, tabID TabID) {
+	C.crane_mock_host_request_resync(host, C.crane_tab_id(tabID))
+}
+
+func craneHostSetPreferences(host craneHostPtr, prefs UserPreferences) {
+	enc := newWireEncoder(16)
+	enc.writeUserPreferences(prefs)
+	p, l := bytesArg(enc.bytes())
+	C.fyre_host_set_preferences(host, p, l)
+}
+
+func craneHostNotifyMemoryPressure(host craneHostPtr, level MemoryPressureLevel) {
+	C.crane_mock_host_notify_memory_pressure(host, C.uint8_t(level))
+}
+
+func craneHostFlushStorage(host craneHostPtr) {
+	C.crane_mock_host_flush_storage(host)
+}
+
+func craneHostRegisterCapabilityID(host craneHostPtr, id string) {
+	p, l := stringArg(id)
+	C.fyre_host_register_capability_id(host, p, l)
+}
+
+func craneHostUnregisterCapabilityID(host craneHostPtr, id string) {
+	p, l := stringArg(id)
+	C.fyre_host_unregister_capability_id(host, p, l)
+}
+
+func craneHostSetNetworkReachability(host craneHostPtr, state ReachabilityState) {
+	enc := newWireEncoder(32)
+	enc.writeReachability(state)
+	p, l := bytesArg(enc.bytes())
+	C.fyre_host_set_network_reachability(host, p, l)
+}
+
+func craneHostSetViewport(host craneHostPtr, tabID TabID, metrics ViewportMetrics) {
+	cm := C.crane_viewport_metrics_t{
+		width:           C.double(metrics.Width),
+		height:          C.double(metrics.Height),
+		scale_factor:    C.double(metrics.ScaleFactor),
+		refresh_rate_hz: C.double(metrics.RefreshRateHz),
+	}
+	C.crane_mock_host_set_viewport(host, C.crane_tab_id(tabID), cm)
+}
+
+func craneHostSetVisibility(host craneHostPtr, tabID TabID, visible bool) {
+	C.crane_mock_host_set_visibility(host, C.crane_tab_id(tabID), C.bool(visible))
+}
+
+func craneHostEmitConsole(host craneHostPtr, level ConsoleLevel, message string) {
+	p, l := stringArg(message)
+	C.fyre_host_emit_console(host, C.uint8_t(level), p, l)
+}
+
+func craneHostEmitNavigation(host craneHostPtr, nav wireNavigationEvent) {
+	enc := newWireEncoder(128)
+	enc.writeNavigationEvent(nav)
+	p, l := bytesArg(enc.bytes())
+	C.fyre_host_emit_navigation(host, p, l)
+}
+
+// ---- GeometrySnapshot Wrappers (All 14 crane_geometry_* Functions) ----
+
+type craneGeometryPtr = *C.crane_geometry_t
+
+func craneGeometryCreate() craneGeometryPtr {
+	return C.crane_geometry_create()
+}
+
+func craneGeometryDestroy(g craneGeometryPtr) {
+	C.crane_geometry_destroy(g)
+}
+
+func craneGeometryReset(g craneGeometryPtr) {
+	C.crane_geometry_reset(g)
+}
+
+func craneGeometryUpdateNode(
+	g craneGeometryPtr,
+	nodeID NodeID,
+	frame Rect,
+	isRendered bool,
+	zOrder int64,
+	hasScroll bool,
+	scroll ScrollMetrics,
+	hasRenderedText bool,
+	renderedText string,
+) {
+	cf := C.crane_rect_t{
+		x:      C.double(frame.X),
+		y:      C.double(frame.Y),
+		width:  C.double(frame.Width),
+		height: C.double(frame.Height),
+	}
+	cs := C.crane_scroll_metrics_t{
+		offset_x:        C.double(scroll.OffsetX),
+		offset_y:        C.double(scroll.OffsetY),
+		content_width:   C.double(scroll.ContentWidth),
+		content_height:  C.double(scroll.ContentHeight),
+		viewport_width:  C.double(scroll.ViewportWidth),
+		viewport_height: C.double(scroll.ViewportHeight),
+	}
+	tp, tl := stringArg(renderedText)
+	C.fyre_geometry_update_node(
+		g,
+		C.crane_node_id(nodeID),
+		cf,
+		C.bool(isRendered),
+		C.int64_t(zOrder),
+		C.bool(hasScroll),
+		cs,
+		C.bool(hasRenderedText),
+		tp, tl,
+	)
+}
+
+func craneGeometryUpdateScroll(g craneGeometryPtr, nodeID NodeID, metrics ScrollMetrics) {
+	cs := C.crane_scroll_metrics_t{
+		offset_x:        C.double(metrics.OffsetX),
+		offset_y:        C.double(metrics.OffsetY),
+		content_width:   C.double(metrics.ContentWidth),
+		content_height:  C.double(metrics.ContentHeight),
+		viewport_width:  C.double(metrics.ViewportWidth),
+		viewport_height: C.double(metrics.ViewportHeight),
+	}
+	C.crane_geometry_update_scroll(g, C.crane_node_id(nodeID), cs)
+}
+
+func craneGeometryRemoveNode(g craneGeometryPtr, nodeID NodeID) {
+	C.crane_geometry_remove_node(g, C.crane_node_id(nodeID))
+}
+
+func craneGeometryUpdateViewport(g craneGeometryPtr, viewport ViewportMetrics) {
+	cv := C.crane_viewport_metrics_t{
+		width:           C.double(viewport.Width),
+		height:          C.double(viewport.Height),
+		scale_factor:    C.double(viewport.ScaleFactor),
+		refresh_rate_hz: C.double(viewport.RefreshRateHz),
+	}
+	C.crane_geometry_update_viewport(g, cv)
+}
+
+func craneGeometryGetViewport(g craneGeometryPtr) ViewportMetrics {
+	cv := C.crane_geometry_get_viewport(g)
+	return ViewportMetrics{
+		Width:         float64(cv.width),
+		Height:        float64(cv.height),
+		ScaleFactor:   float64(cv.scale_factor),
+		RefreshRateHz: float64(cv.refresh_rate_hz),
+	}
+}
+
+func craneGeometryHitTest(g craneGeometryPtr, x, y float64) (NodeID, bool) {
+	var out C.crane_node_id
+	ok := bool(C.crane_geometry_hit_test(g, C.double(x), C.double(y), &out))
+	return NodeID(out), ok
+}
+
+func craneGeometryGetLayoutBox(g craneGeometryPtr, nodeID NodeID) (Rect, bool) {
+	var out C.crane_rect_t
+	ok := bool(C.crane_geometry_get_layout_box(g, C.crane_node_id(nodeID), &out))
+	return Rect{
+		X:      float64(out.x),
+		Y:      float64(out.y),
+		Width:  float64(out.width),
+		Height: float64(out.height),
+	}, ok
+}
+
+func craneGeometryIsRendered(g craneGeometryPtr, nodeID NodeID) bool {
+	return bool(C.crane_geometry_is_rendered(g, C.crane_node_id(nodeID)))
+}
+
+func craneGeometryGetScroll(g craneGeometryPtr, nodeID NodeID) (ScrollMetrics, bool) {
+	var out C.crane_scroll_metrics_t
+	ok := bool(C.crane_geometry_get_scroll(g, C.crane_node_id(nodeID), &out))
+	return ScrollMetrics{
+		OffsetX:        float64(out.offset_x),
+		OffsetY:        float64(out.offset_y),
+		ContentWidth:   float64(out.content_width),
+		ContentHeight:  float64(out.content_height),
+		ViewportWidth:  float64(out.viewport_width),
+		ViewportHeight: float64(out.viewport_height),
+	}, ok
+}
+
+func craneGeometryGetRenderedText(g craneGeometryPtr, nodeID NodeID) (string, bool) {
+	var out C.crane_owned_bytes_t
+	ok := bool(C.crane_geometry_get_rendered_text(g, C.crane_node_id(nodeID), &out))
+	if !ok {
+		C.crane_bytes_free(out)
+		return "", false
+	}
+	return ownedBytesToString(out), true
+}
+
+func craneGeometryTrackedCount(g craneGeometryPtr) int {
+	return int(C.crane_geometry_tracked_count(g))
 }

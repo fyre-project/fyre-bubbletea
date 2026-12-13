@@ -17,7 +17,7 @@ import (
 )
 
 // RenderContext carries viewport dimensions, terminal capabilities, focus state,
-// animation tick, and collectors populated during a single render pass.
+// animation tick, registries, caches, and collectors populated during a single render pass.
 type RenderContext struct {
 	Width            int
 	Height           int
@@ -27,11 +27,18 @@ type RenderContext struct {
 	SelectedRows     map[fyrebridge.NodeID]int
 	LifecycleContext map[string]string
 	IsOverlayPass    bool
+	Elements         *ElementRegistry
+	Modifiers        *ModifierRegistry
+	ImageCache       *ImageCache
+	Transitions      *NumericTransitionTracker
+	Store            *Store
+	BaseURL          string
 
-	FocusableIDs   []fyrebridge.NodeID
-	OverlayActions map[fyrebridge.NodeID]string
-	Diagnostics    []fyrebridge.Diagnostic
-	ModalNodes     []*fyrebridge.SubtreeNode
+	FocusableIDs      []fyrebridge.NodeID
+	OverlayActions    map[fyrebridge.NodeID]string
+	Diagnostics       []fyrebridge.Diagnostic
+	ModalNodes        []*fyrebridge.SubtreeNode
+	LiveAnnouncements []LiveAnnouncement
 
 	palette themePalette
 }
@@ -59,9 +66,11 @@ type RenderResult struct {
 	ScrollOffset        int
 	FocusableIDs        []fyrebridge.NodeID
 	Diagnostics         []fyrebridge.Diagnostic
+	LiveAnnouncements   []LiveAnnouncement
 	ActiveLifecycleTier fyrebridge.LifecycleTemplateTier
 	HasModal            bool
 	HasDialog           bool
+	IsFrozenSnapshot    bool
 }
 
 // HitTest performs a reverse-order hit test against r.HitRects so that the
@@ -75,9 +84,18 @@ func (r RenderResult) HitTest(x, y int) (HitRect, bool) {
 	return HitRect{}, false
 }
 
+type nodeBox struct {
+	NodeID       fyrebridge.NodeID
+	X, Y, W, H   int
+	ZOrder       int64
+	RenderedText string
+	Scroll       *fyrebridge.ScrollMetrics
+}
+
 type renderedBlock struct {
-	text string
-	hits []HitRect
+	text  string
+	hits  []HitRect
+	boxes []nodeBox
 }
 
 type themePalette struct {
@@ -215,13 +233,18 @@ func NewRenderContext(width, height int, profile fyrebridge.ClientProfile, focus
 		SelectedRows:     make(map[fyrebridge.NodeID]int),
 		LifecycleContext: make(map[string]string),
 		OverlayActions:   make(map[fyrebridge.NodeID]string),
+		Elements:         defaultElementRegistry,
 		palette:          buildPalette(profile),
 	}
 }
 
-// RenderSession renders a TabSession's live VML DOM tree, modal overlays,
-// VML §5 4-tier lifecycle overlays, and active DialogRequest into a crisp
-// Bubble Tea / Lip Gloss string constrained to width x height.
+var defaultElementRegistry = NewElementRegistry()
+
+// RenderSession renders a TabSession's live VML DOM tree (or frozen back-stack
+// snapshot), modal/sheet overlays, VML §5 4-tier lifecycle overlays, active
+// DialogRequest, and optional NodeHighlightOverlay into a crisp Bubble Tea /
+// Lip Gloss string constrained to width x height, while syncing live cell rects,
+// renderedText, scroll metrics, and viewport into session.Geometry.
 func RenderSession(engine *Engine, session *TabSession, width, height, tick int) RenderResult {
 	if width < 20 {
 		width = 20
@@ -242,16 +265,45 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 
 	ctx := NewRenderContext(width, height, profile, session.FocusedNodeID(), tick)
 	ctx.SelectedRows = session.snapshotSelectedRows()
+	ctx.Store = session.Store
+	ctx.Transitions = session.Transitions
+	ctx.BaseURL = session.CurrentURL()
+	if engine != nil {
+		ctx.Elements = engine.Elements
+		ctx.Modifiers = engine.Modifiers
+		ctx.ImageCache = engine.ImageCache
+	}
 
-	body := session.Store.Body()
+	// Consume pending document-level ScrollToOp before laying out the viewport.
+	if docScroll, ok := session.Store.ConsumePendingDocScroll(); ok {
+		session.SetScrollOffset(int(math.Round(docScroll.Y)))
+	}
+
+	isFrozen := session.IsShowingFrozenSnapshot()
+	var body *fyrebridge.SubtreeNode
+	if isFrozen {
+		body = unwrapBody(session.FrozenRoot())
+	} else {
+		body = session.Store.Body()
+	}
+
 	var baseBlock renderedBlock
 	if body != nil {
 		baseBlock = renderNodeBlock(body, ctx, width)
 	}
 
+	// Consume pending ScrollIntoViewOp using exact pre-clip cell boxes.
+	if siv, ok := session.Store.ConsumePendingScrollIntoView(); ok {
+		if targetBox, found := findNodeBox(baseBlock.boxes, siv.NodeID); found {
+			curOff := session.ScrollOffset()
+			nextOff := computeScrollIntoViewOffset(targetBox.Y, targetBox.H, curOff, height, siv.Anchor)
+			session.SetScrollOffset(nextOff)
+		}
+	}
+
 	// Apply vertical viewport scrollOffset clipping to the base document before
 	// compositing any centered overlays so overlays always sit in the visible
-	// viewport and HitRects align 1:1 with (0, 0) of RenderResult.Content.
+	// viewport and HitRects/Geometry boxes align 1:1 with (0, 0) of RenderResult.Content.
 	totalLines := 0
 	effectiveScroll := 0
 	finalBlock := baseBlock
@@ -273,10 +325,51 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 			end := minInt(totalLines, effectiveScroll+height)
 			visibleH := end - effectiveScroll
 			finalBlock = renderedBlock{
-				text: strings.Join(lines[effectiveScroll:end], "\n"),
-				hits: clipHits(baseBlock.hits, effectiveScroll, visibleH),
+				text:  strings.Join(lines[effectiveScroll:end], "\n"),
+				hits:  clipHits(baseBlock.hits, effectiveScroll, visibleH),
+				boxes: clipBoxes(baseBlock.boxes, effectiveScroll, visibleH),
 			}
 		}
+	}
+
+	// Distinct Sheet vs FullScreenCover navigation presentation hints.
+	switch session.PresentationHint() {
+	case fyrebridge.PresentationSheet:
+		sheetW := minInt(maxInt(24, width-4), 76)
+		sheetTitle := strings.TrimSpace(session.Title())
+		headerText := "━━━ SHEET ━━━"
+		if !ctx.palette.unicode {
+			headerText = "--- SHEET ---"
+		}
+		if sheetTitle != "" {
+			headerText = "━━━ " + sheetTitle + " (SHEET) ━━━"
+			if !ctx.palette.unicode {
+				headerText = "--- " + sheetTitle + " (SHEET) ---"
+			}
+		}
+		hdr := renderedBlock{text: ctx.palette.applyFg(lipgloss.NewStyle().Bold(true), ctx.palette.accent).Render(headerText)}
+		sheetBody := joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{hdr, finalBlock})
+		sheetStyle := lipgloss.NewStyle().Border(ctx.palette.roundedBorder()).Padding(0, 1).Width(sheetW)
+		sheetStyle = ctx.palette.applyBg(ctx.palette.applyBorderFg(sheetStyle, ctx.palette.accent), ctx.palette.surface)
+		wrapped := wrapStyleBlock(sheetStyle, sheetBody)
+		finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(wrapped.text)), lipgloss.Center, lipgloss.Center, wrapped)
+	case fyrebridge.PresentationFullScreenCover:
+		coverTitle := strings.TrimSpace(session.Title())
+		banner := "FULL SCREEN COVER"
+		if coverTitle != "" {
+			banner = coverTitle + " · FULL SCREEN COVER"
+		}
+		hdrStyle := lipgloss.NewStyle().Bold(true).Width(maxInt(12, width)).Padding(0, 1)
+		if ctx.palette.mono {
+			hdrStyle = hdrStyle.Reverse(true)
+		} else {
+			hdrStyle = ctx.palette.applyBg(ctx.palette.applyFg(hdrStyle, ctx.palette.accentFg), ctx.palette.accent)
+		}
+		coverBody := joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{
+			{text: hdrStyle.Render(banner)},
+			finalBlock,
+		})
+		finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(coverBody.text)), lipgloss.Left, lipgloss.Top, coverBody)
 	}
 
 	conn := session.ConnectionState()
@@ -291,7 +384,11 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 		ctx.FocusableIDs = modalFocusables
 		for _, m := range ctx.ModalNodes {
 			modalBlock := renderModalOverlayBlock(m, ctx, width)
-			finalBlock = compositeCenteredBlock(finalBlock.text, modalBlock, width, height)
+			if strings.EqualFold(attrOr(m, "presentation", ""), "fullscreencover") {
+				finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(modalBlock.text)), lipgloss.Left, lipgloss.Top, modalBlock)
+			} else {
+				finalBlock = compositeCenteredBlock(finalBlock.text, modalBlock, width, height)
+			}
 		}
 		if len(ctx.FocusableIDs) == 0 {
 			ctx.FocusableIDs = savedFocusables
@@ -299,7 +396,9 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	}
 
 	// VML §5 4-Tier Lifecycle Overlay / Replacement when not connected.
-	if engine != nil && conn.Kind != fyrebridge.ConnectionConnected {
+	showLifecycle := engine != nil && conn.Kind != fyrebridge.ConnectionConnected &&
+		!(conn.Kind == fyrebridge.ConnectionLaunch && strings.TrimSpace(baseBlock.text) != "")
+	if showLifecycle {
 		if tmpl := engine.ResolveLifecycleTemplate(session.ID); tmpl != nil && tmpl.Subtree != nil {
 			activeTier = tmpl.Tier
 			statusStr := ""
@@ -316,6 +415,9 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 			}
 			overlayCtx := NewRenderContext(width, height, profile, session.FocusedNodeID(), tick)
 			overlayCtx.IsOverlayPass = true
+			overlayCtx.Elements = ctx.Elements
+			overlayCtx.Modifiers = ctx.Modifiers
+			overlayCtx.ImageCache = ctx.ImageCache
 			overlayCtx.LifecycleContext = map[string]string{
 				"errorMessage": errMsg,
 				"statusCode":   statusStr,
@@ -342,19 +444,164 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 		finalBlock = compositeCenteredBlock(finalBlock.text, dlgBlock, width, height)
 	}
 
+	// Sync live GeometrySnapshot (all 14 crane_geometry_* functions) on every render!
+	if session.Geometry != nil {
+		vp := fyrebridge.ViewportMetrics{
+			Width:         float64(width),
+			Height:        float64(height),
+			ScaleFactor:   1.0,
+			RefreshRateHz: 60.0,
+		}
+		prevVP := session.Geometry.Viewport()
+		session.Geometry.Reset()
+		session.Geometry.UpdateViewport(vp)
+
+		// Record root/document scroll metrics if body exists.
+		if body != nil && body.ID != 0 {
+			docScroll := fyrebridge.ScrollMetrics{
+				OffsetX:        0,
+				OffsetY:        float64(effectiveScroll),
+				ContentWidth:   float64(width),
+				ContentHeight:  float64(maxInt(totalLines, height)),
+				ViewportWidth:  float64(width),
+				ViewportHeight: float64(height),
+			}
+			txt := ansi.Strip(finalBlock.text)
+			session.Geometry.UpdateNode(
+				body.ID,
+				fyrebridge.Rect{X: 0, Y: 0, Width: float64(width), Height: float64(height)},
+				true,
+				0,
+				&docScroll,
+				&txt,
+			)
+		}
+
+		// Sync every tracked element box (cell rects, scroll metrics, renderedText).
+		for idx, b := range finalBlock.boxes {
+			if b.NodeID == 0 {
+				continue
+			}
+			var txtPtr *string
+			if b.RenderedText != "" {
+				t := b.RenderedText
+				txtPtr = &t
+			}
+			z := b.ZOrder
+			if z == 0 {
+				z = int64(idx + 1)
+			}
+			session.Geometry.UpdateNode(
+				b.NodeID,
+				fyrebridge.Rect{X: float64(b.X), Y: float64(b.Y), Width: float64(b.W), Height: float64(b.H)},
+				true,
+				z,
+				b.Scroll,
+				txtPtr,
+			)
+			if b.Scroll != nil {
+				session.Geometry.UpdateScroll(b.NodeID, *b.Scroll)
+			}
+		}
+
+		// Ensure interactive controls sit on top in GeometrySnapshot hit-testing.
+		for idx, h := range finalBlock.hits {
+			if h.NodeID == 0 {
+				continue
+			}
+			var txtPtr *string
+			if n := session.Store.Node(h.NodeID); n != nil {
+				if t := strings.TrimSpace(n.TextContent()); t != "" {
+					txtPtr = &t
+				}
+			}
+			session.Geometry.UpdateNode(
+				h.NodeID,
+				fyrebridge.Rect{X: float64(h.X), Y: float64(h.Y), Width: float64(h.W), Height: float64(h.H)},
+				true,
+				int64(1000+idx),
+				nil,
+				txtPtr,
+			)
+		}
+
+		if engine != nil && engine.Host != nil && (prevVP.Width != vp.Width || prevVP.Height != vp.Height) {
+			_ = engine.Host.SetViewport(session.ID, vp)
+		}
+	}
+
+	// Composite TUI NodeHighlightOverlay when DevTools / inspector highlights a node.
+	outputText := finalBlock.text
+	if hiID := session.HighlightedNodeID(); hiID != 0 && session.Geometry != nil {
+		outputText = RenderHighlightOverlay(outputText, session.Geometry, session.Store, hiID, width, height, ctx.palette)
+	}
+
+	if engine != nil && engine.diagnostics != nil {
+		for _, d := range ctx.Diagnostics {
+			engine.diagnostics.Emit(d)
+		}
+	}
 	session.Store.SetRenderDiagnostics(ctx.Diagnostics)
+	session.setLiveAnnouncements(ctx.LiveAnnouncements)
 	session.updateRenderMetadata(ctx.FocusableIDs, ctx.OverlayActions, activeTier)
 
 	return RenderResult{
-		Content:             finalBlock.text,
+		Content:             outputText,
 		HitRects:            append([]HitRect(nil), finalBlock.hits...),
 		TotalLines:          totalLines,
 		ScrollOffset:        effectiveScroll,
 		FocusableIDs:        append([]fyrebridge.NodeID(nil), ctx.FocusableIDs...),
 		Diagnostics:         append([]fyrebridge.Diagnostic(nil), ctx.Diagnostics...),
+		LiveAnnouncements:   append([]LiveAnnouncement(nil), ctx.LiveAnnouncements...),
 		ActiveLifecycleTier: activeTier,
 		HasModal:            hasModal,
 		HasDialog:           dlg != nil,
+		IsFrozenSnapshot:    isFrozen,
+	}
+}
+
+func unwrapBody(root *fyrebridge.SubtreeNode) *fyrebridge.SubtreeNode {
+	if root == nil {
+		return nil
+	}
+	if root.Kind == fyrebridge.NodeKindElement && root.Tag == "vml" {
+		for _, ch := range root.Children {
+			if ch != nil && ch.Kind == fyrebridge.NodeKindElement && ch.Tag == "body" {
+				return ch
+			}
+		}
+	}
+	return root
+}
+
+func findNodeBox(boxes []nodeBox, id fyrebridge.NodeID) (nodeBox, bool) {
+	for i := len(boxes) - 1; i >= 0; i-- {
+		if boxes[i].NodeID == id {
+			return boxes[i], true
+		}
+	}
+	return nodeBox{}, false
+}
+
+func computeScrollIntoViewOffset(targetY, targetH, curOffset, viewportH int, anchor fyrebridge.ScrollAnchor) int {
+	if viewportH <= 0 {
+		return curOffset
+	}
+	switch anchor {
+	case fyrebridge.ScrollAnchorTop, fyrebridge.ScrollAnchorLeading:
+		return maxInt(0, targetY)
+	case fyrebridge.ScrollAnchorCenter:
+		return maxInt(0, targetY-(viewportH-targetH)/2)
+	case fyrebridge.ScrollAnchorBottom, fyrebridge.ScrollAnchorTrailing:
+		return maxInt(0, targetY+targetH-viewportH)
+	default: // nearest
+		if targetY < curOffset {
+			return maxInt(0, targetY)
+		}
+		if targetY+targetH > curOffset+viewportH {
+			return maxInt(0, targetY+targetH-viewportH)
+		}
+		return curOffset
 	}
 }
 
@@ -406,7 +653,14 @@ func renderElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 		}
 		return renderVerticalChildrenBlock(node.Children, ctx, maxWidth, 0, lipgloss.Left)
 	case "body":
-		return renderVStackBlock(node, ctx, maxWidth, 1)
+		blk := renderVStackBlock(node, ctx, maxWidth, 1)
+		return attachNodeBox(node, blk)
+	}
+
+	// Honor WAI-ARIA `aria-hidden="true"` by omitting the element and subtree from
+	// presentation, focus order, and geometry.
+	if isARIAHidden(node) {
+		return renderedBlock{}
 	}
 
 	// Defer open Modal/Popup elements to the top-level compositor pass.
@@ -417,94 +671,168 @@ func renderElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 		return renderedBlock{}
 	}
 
+	// Record WAI-ARIA live-region announcements for the TUI status bar.
+	aria := ParseARIA(node, ctx.Elements)
+	if aria.Live == "polite" || aria.Live == "assertive" {
+		ann := aria.Label
+		if ann == "" {
+			ann = aria.ValueText
+		}
+		if ann == "" {
+			ann = normalizeInlineWhitespace(node.TextContent())
+		}
+		if ann != "" {
+			ctx.LiveAnnouncements = append(ctx.LiveAnnouncements, LiveAnnouncement{
+				NodeID:     node.ID,
+				Politeness: aria.Live,
+				Text:       ann,
+			})
+		}
+	}
+
+	// Check custom ElementRegistry first (runs inside panic-recovering FYRE-VIEW-001 boundary).
+	if ctx.Elements != nil {
+		if _, customRenderer, ok := ctx.Elements.LookupCustom(node.Tag); ok {
+			blk := renderCustomWithFaultBoundary(node, customRenderer, ctx, maxWidth)
+			return attachNodeBox(node, blk)
+		}
+	}
+
+	var blk renderedBlock
 	switch node.Tag {
 	// Layouts
 	case "VStack", "Column":
-		return renderVStackBlock(node, ctx, maxWidth, 0)
+		blk = renderVStackBlock(node, ctx, maxWidth, 0)
 	case "HStack", "Row":
-		return renderHStackBlock(node, ctx, maxWidth)
+		blk = renderHStackBlock(node, ctx, maxWidth)
+	case "ZStack", "Overlay":
+		blk = renderZStackBlock(node, ctx, maxWidth)
+	case "Center":
+		blk = renderCenterBlock(node, ctx, maxWidth)
+	case "Clear":
+		blk = renderClearBlock(node, ctx, maxWidth)
 	case "Box", "Card", "Panel", "Block", "Section":
-		return renderBoxBlock(node, ctx, maxWidth)
+		blk = renderBoxBlock(node, ctx, maxWidth)
 	case "Grid":
-		return renderGridBlock(node, ctx, maxWidth)
+		blk = renderGridBlock(node, ctx, maxWidth)
 	case "Spacer":
-		return renderedBlock{text: renderSpacer(node)}
+		blk = renderedBlock{text: renderSpacer(node)}
 	case "Divider", "Rule":
-		return renderedBlock{text: renderDivider(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderDivider(node, ctx, maxWidth)}
 	case "ScrollView", "Viewport":
-		return renderScrollViewBlock(node, ctx, maxWidth)
+		blk = renderScrollViewBlock(node, ctx, maxWidth)
 
-	// Typography
-	case "Text":
-		return renderTextBlock(node, ctx, maxWidth)
-	case "Paragraph":
-		return renderTextBlock(node, ctx, maxWidth)
+	// Typography & Media
+	case "Text", "Paragraph":
+		blk = renderTextBlock(node, ctx, maxWidth)
+	case "Heading":
+		blk = renderHeadingBlock(node, ctx, maxWidth)
+	case "Label":
+		blk = renderLabelBlock(node, ctx, maxWidth)
 	case "Span":
-		return renderInlineSpanBlock(node, ctx)
+		blk = renderInlineSpanBlock(node, ctx)
 	case "Markdown":
-		return renderedBlock{text: renderMarkdown(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderMarkdown(node, ctx, maxWidth)}
 	case "Badge", "Tag":
-		return renderedBlock{text: renderBadge(node, ctx)}
+		blk = renderedBlock{text: renderBadge(node, ctx)}
 	case "Code":
-		return renderedBlock{text: renderCode(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderCode(node, ctx, maxWidth)}
+	case "Image":
+		blk = renderImageBlock(node, ctx, maxWidth)
+	case "AsyncImage":
+		blk = renderAsyncImageBlock(node, ctx, maxWidth)
 
 	// Interactive Controls
 	case "Button":
-		return renderButtonBlock(node, ctx, maxWidth)
-	case "TextInput":
-		return renderTextInputBlock(node, ctx, maxWidth)
-	case "Checkbox", "Toggle":
-		return renderToggleBlock(node, ctx, maxWidth)
+		blk = renderButtonBlock(node, ctx, maxWidth)
+	case "TextInput", "Input":
+		blk = renderTextInputBlock(node, ctx, maxWidth)
+	case "TextArea":
+		blk = renderTextAreaBlock(node, ctx, maxWidth)
+	case "SearchBar", "SearchInput":
+		blk = renderSearchBarBlock(node, ctx, maxWidth)
+	case "Checkbox", "Toggle", "Switch":
+		blk = renderToggleBlock(node, ctx, maxWidth)
 	case "RadioGroup":
-		return renderRadioGroupBlock(node, ctx, maxWidth)
-	case "RadioItem":
-		return renderRadioItemBlock(node, ctx, maxWidth, false)
+		blk = renderRadioGroupBlock(node, ctx, maxWidth)
+	case "RadioItem", "Radio":
+		blk = renderRadioItemBlock(node, ctx, maxWidth, false)
 	case "Slider":
-		return renderSliderBlock(node, ctx, maxWidth)
+		blk = renderSliderBlock(node, ctx, maxWidth)
 	case "Stepper":
-		return renderStepperBlock(node, ctx, maxWidth)
+		blk = renderStepperBlock(node, ctx, maxWidth)
+	case "NumberInput":
+		blk = renderNumberInputBlock(node, ctx, maxWidth)
+	case "Select":
+		blk = renderSelectBlock(node, ctx, maxWidth)
+	case "Option":
+		blk = renderOptionBlock(node, ctx, maxWidth)
 	case "Tabs":
-		return renderTabsBlock(node, ctx, maxWidth)
+		blk = renderTabsBlock(node, ctx, maxWidth)
 	case "Tab":
-		return renderVStackBlock(node, ctx, maxWidth, 0)
+		blk = renderVStackBlock(node, ctx, maxWidth, 0)
 	case "Link":
-		return renderLinkBlock(node, ctx, maxWidth)
+		blk = renderLinkBlock(node, ctx, maxWidth)
 
-	// Data & Motion
+	// Data, Graphics & Motion
 	case "List":
-		return renderListBlock(node, ctx, maxWidth)
+		blk = renderListBlock(node, ctx, maxWidth)
 	case "ListItem":
-		return renderListItemBlock(node, ctx, maxWidth, false, -1)
+		blk = renderListItemBlock(node, ctx, maxWidth, false, -1)
 	case "Table":
-		return renderTableBlock(node, ctx, maxWidth)
+		blk = renderTableBlock(node, ctx, maxWidth)
 	case "Cell", "Header":
-		return renderTextBlock(node, ctx, maxWidth)
+		blk = renderTextBlock(node, ctx, maxWidth)
 	case "Progress", "Gauge":
-		return renderedBlock{text: renderProgress(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderProgress(node, ctx, maxWidth)}
+	case "LineGauge":
+		blk = renderedBlock{text: renderLineGauge(node, ctx, maxWidth)}
+	case "Canvas":
+		blk = renderCanvasBlock(node, ctx, maxWidth)
+	case "CanvasLine", "CanvasRect", "CanvasCircle", "CanvasWave", "CanvasOrbit":
+		// Canvas child primitives are consumed directly by <Canvas>.
+		return renderedBlock{}
 	case "Sparkline":
-		return renderedBlock{text: renderSparkline(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderSparkline(node, ctx, maxWidth)}
 	case "BarChart":
-		return renderedBlock{text: renderBarChart(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderBarChart(node, ctx, maxWidth)}
 	case "Bar":
-		return renderedBlock{text: renderSingleBar(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderSingleBar(node, ctx, maxWidth)}
 	case "Spinner":
-		return renderedBlock{text: renderSpinner(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderSpinner(node, ctx, maxWidth)}
 	case "PhaseAnimator":
-		return renderedBlock{text: renderPhaseAnimator(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderPhaseAnimator(node, ctx, maxWidth)}
 	case "AnimatedCounter":
-		return renderedBlock{text: renderAnimatedCounter(node, ctx, maxWidth)}
+		blk = renderedBlock{text: renderAnimatedCounter(node, ctx, maxWidth)}
 
 	default:
-		// Fault isolation: record structured diagnostic warning and render resilient fallback.
-		ctx.Diagnostics = append(ctx.Diagnostics, fyrebridge.Diagnostic{
-			Severity: fyrebridge.DiagnosticWarning,
-			Code:     "RENDER_UNKNOWN_TAG",
-			Message:  fmt.Sprintf("unknown Bubble Tea VML element <%s>; rendered with fault-isolated fallback", node.Tag),
-			NodeID:   node.ID,
-		})
-		return renderFallbackElementBlock(node, ctx, maxWidth)
+		// Fault isolation: emit FYRE-TAG-002 when only casing differs from a registered tag,
+		// otherwise emit FYRE-TAG-001, and render a resilient fallback.
+		reg := ctx.Elements
+		if reg == nil {
+			reg = defaultSuggestRegistry
+		}
+		if canon, ok := reg.SuggestTag(node.Tag); ok {
+			ctx.Diagnostics = append(ctx.Diagnostics, fyrebridge.Diagnostic{
+				Severity: fyrebridge.DiagnosticWarning,
+				Code:     fyrebridge.DiagTagCasing,
+				Message:  fmt.Sprintf("unknown tag <%s> — did you mean <%s>? VML element tags are case-sensitive", node.Tag, canon),
+				NodeID:   node.ID,
+			})
+		} else {
+			ctx.Diagnostics = append(ctx.Diagnostics, fyrebridge.Diagnostic{
+				Severity: fyrebridge.DiagnosticWarning,
+				Code:     fyrebridge.DiagTagUnknown,
+				Message:  fmt.Sprintf("unknown Bubble Tea VML element <%s>; rendered with fault-isolated fallback", node.Tag),
+				NodeID:   node.ID,
+			})
+		}
+		blk = renderFallbackElementBlock(node, ctx, maxWidth)
 	}
+	return attachNodeBox(node, blk)
 }
+
+var defaultSuggestRegistry = NewElementRegistry()
 
 func isNodeVisible(node *fyrebridge.SubtreeNode) bool {
 	if v, ok := node.Attr("open"); ok {
@@ -527,7 +855,7 @@ func registerFocusable(node *fyrebridge.SubtreeNode, ctx *RenderContext) {
 	if node == nil || node.ID == 0 {
 		return
 	}
-	if node.InteractionStates.Has(fyrebridge.InteractionDisabled) {
+	if isARIADisabled(node) || isARIAHidden(node) {
 		return
 	}
 	ctx.FocusableIDs = append(ctx.FocusableIDs, node.ID)
@@ -545,9 +873,11 @@ func resolveNodeStyle(node *fyrebridge.SubtreeNode, base lipgloss.Style, ctx *Re
 	}
 	opts := StyleApplyOptions{
 		NodeID:     node.ID,
+		TagName:    node.Tag,
 		Focused:    isFocused(node, ctx),
 		ColorDepth: ctx.Profile.ColorDepth,
 		Unicode:    ctx.Profile.Unicode,
+		Registry:   ctx.Modifiers,
 	}
 	s, hints := ApplyModifiersWithOptions(base, stmts, opts)
 	if len(hints.Diagnostics) > 0 {
@@ -564,7 +894,7 @@ func collectNodeStyleStatements(node *fyrebridge.SubtreeNode) []string {
 		return node.ResolvedStyles
 	}
 	if raw, ok := node.Attr("style"); ok && strings.TrimSpace(raw) != "" {
-		return ParseStyleStatements(raw)
+		return []string{raw}
 	}
 	return nil
 }
@@ -906,15 +1236,25 @@ func renderScrollViewBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 	content := renderVerticalChildrenBlock(node.Children, ctx, innerW, 0, lipgloss.Left)
 
 	scrollOff := 0
-	if oAttr, ok := node.Attr("offset"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(oAttr)); err == nil && n > 0 {
-			scrollOff = n
-		}
-	} else if oAttr, ok := node.Attr("scrollOffset"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(oAttr)); err == nil && n > 0 {
-			scrollOff = n
+	if ctx.Store != nil && node.ID != 0 {
+		if pos, ok := ctx.Store.ScrollPosition(node.ID); ok && pos.Y >= 0 {
+			scrollOff = int(math.Round(pos.Y))
 		}
 	}
+	if scrollOff == 0 {
+		if oAttr, ok := node.Attr("offset"); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(oAttr)); err == nil && n > 0 {
+				scrollOff = n
+			}
+		} else if oAttr, ok := node.Attr("scrollOffset"); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(oAttr)); err == nil && n > 0 {
+				scrollOff = n
+			}
+		}
+	}
+
+	totalW, totalH := lipgloss.Size(content.text)
+	visibleH := totalH
 
 	maxH := hints.Height
 	if hAttr, ok := node.Attr("height"); ok {
@@ -928,7 +1268,7 @@ func renderScrollViewBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 			scrollOff = maxInt(0, len(lines)-1)
 		}
 		sliced := lines[scrollOff:]
-		visibleH := len(sliced)
+		visibleH = len(sliced)
 		if maxH > 0 && len(sliced) > maxH {
 			visibleH = maxH - 1
 			visible := append([]string(nil), sliced[:visibleH]...)
@@ -936,18 +1276,230 @@ func renderScrollViewBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 			visible = append(visible, ctx.palette.applyFg(lipgloss.NewStyle().Faint(true), ctx.palette.fgMuted).Render(more))
 			content.text = strings.Join(visible, "\n")
 			content.hits = clipHits(content.hits, scrollOff, visibleH)
+			content.boxes = clipBoxes(content.boxes, scrollOff, visibleH)
 		} else {
 			content.text = strings.Join(sliced, "\n")
 			content.hits = clipHits(content.hits, scrollOff, visibleH)
+			content.boxes = clipBoxes(content.boxes, scrollOff, visibleH)
 		}
+	}
+
+	var out renderedBlock
+	if hasBoxVisuals(style, hints) {
+		if hints.Width > 0 || hints.HasBorder {
+			style = style.Width(blockW)
+		}
+		out = wrapStyleBlock(style, content)
+	} else {
+		out = content
+	}
+
+	if node.ID != 0 {
+		outW, outH := lipgloss.Size(out.text)
+		scrollCopy := fyrebridge.ScrollMetrics{
+			OffsetX:        0,
+			OffsetY:        float64(scrollOff),
+			ContentWidth:   float64(maxInt(totalW, innerW)),
+			ContentHeight:  float64(totalH),
+			ViewportWidth:  float64(innerW),
+			ViewportHeight: float64(maxInt(visibleH, 1)),
+		}
+		selfBox := nodeBox{
+			NodeID:       node.ID,
+			X:            0,
+			Y:            0,
+			W:            outW,
+			H:            outH,
+			RenderedText: clampRenderedText(out.text),
+			Scroll:       &scrollCopy,
+		}
+		out.boxes = append([]nodeBox{selfBox}, out.boxes...)
+	}
+	return out
+}
+
+func renderZStackBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
+	blockW, innerW := computeContainerWidths(style, hints, maxWidth, hints.HasBorder)
+
+	children := make([]renderedBlock, 0, len(node.Children))
+	maxW, maxH := 0, 0
+	for _, ch := range node.Children {
+		if ch == nil || (ch.Kind == fyrebridge.NodeKindText && strings.TrimSpace(ch.Text) == "") {
+			continue
+		}
+		r := renderNodeBlock(ch, ctx, innerW)
+		if r.text == "" {
+			continue
+		}
+		w, h := lipgloss.Size(r.text)
+		if w > maxW {
+			maxW = w
+		}
+		if h > maxH {
+			maxH = h
+		}
+		children = append(children, r)
+	}
+	if len(children) == 0 {
+		return renderedBlock{}
+	}
+	if len(children) == 1 {
+		if hasBoxVisuals(style, hints) {
+			if hints.Width > 0 || hints.HasBorder {
+				style = style.Width(blockW)
+			}
+			return wrapStyleBlock(style, children[0])
+		}
+		return children[0]
+	}
+
+	hAlign := parseHorizontalPos(attrOr(node, "alignment", hints.Align))
+	vAlign := parseVerticalPos(attrOr(node, "valign", hints.AlignVertical))
+
+	layers := make([]*lipgloss.Layer, 0, len(children))
+	var hits []HitRect
+	var boxes []nodeBox
+	for i, ch := range children {
+		cw, chH := lipgloss.Size(ch.text)
+		dx := 0
+		if gapW := maxW - cw; gapW > 0 {
+			switch hAlign {
+			case lipgloss.Center:
+				dx = gapW / 2
+			case lipgloss.Right:
+				dx = gapW
+			}
+		}
+		dy := 0
+		if gapH := maxH - chH; gapH > 0 {
+			switch vAlign {
+			case lipgloss.Center:
+				dy = gapH / 2
+			case lipgloss.Bottom:
+				dy = gapH
+			}
+		}
+		layers = append(layers, lipgloss.NewLayer(ch.text).X(dx).Y(dy).Z(i*2))
+		if len(ch.hits) > 0 {
+			hits = append(hits, offsetHits(ch.hits, dx, dy)...)
+		}
+		if len(ch.boxes) > 0 {
+			shifted := offsetBoxes(ch.boxes, dx, dy)
+			for j := range shifted {
+				shifted[j].ZOrder += int64(i * 2)
+			}
+			boxes = append(boxes, shifted...)
+		}
+	}
+	comp := lipgloss.NewCompositor(layers...)
+	out := renderedBlock{
+		text:  comp.Render(),
+		hits:  hits,
+		boxes: boxes,
 	}
 	if hasBoxVisuals(style, hints) {
 		if hints.Width > 0 || hints.HasBorder {
 			style = style.Width(blockW)
 		}
-		return wrapStyleBlock(style, content)
+		return wrapStyleBlock(style, out)
 	}
-	return content
+	return out
+}
+
+func renderCenterBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
+	blockW, innerW := computeContainerWidths(style, hints, maxWidth, true)
+	inner := renderVerticalChildrenBlock(node.Children, ctx, innerW, 0, lipgloss.Center)
+	if inner.text == "" {
+		return renderedBlock{}
+	}
+	_, h := lipgloss.Size(inner.text)
+	targetH := h
+	if hints.Height > targetH {
+		targetH = hints.Height
+	}
+	if hAttr, ok := node.Attr("height"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(hAttr)); err == nil && n > targetH {
+			targetH = n
+		}
+	}
+	placed := placeBlock(innerW, targetH, lipgloss.Center, lipgloss.Center, inner)
+	if hasBoxVisuals(style, hints) {
+		if hints.Width > 0 || hints.HasBorder {
+			style = style.Width(blockW)
+		}
+		return wrapStyleBlock(style, placed)
+	}
+	return placed
+}
+
+func renderClearBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	sa := NewSafeAttributes(node, ctx)
+	w := sa.Int("width", maxWidth, 1, maxInt(1, maxWidth))
+	h := sa.Int("height", 1, 1, 64)
+	row := strings.Repeat(" ", w)
+	lines := make([]string, h)
+	for i := range lines {
+		lines[i] = row
+	}
+	return renderedBlock{text: strings.Join(lines, "\n")}
+}
+
+func renderHeadingBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	pal := ctx.palette
+	sa := NewSafeAttributes(node, ctx)
+	level := sa.Int("level", 1, 1, 6)
+
+	base := lipgloss.NewStyle().Bold(true)
+	switch level {
+	case 1:
+		base = pal.applyFg(base.Underline(true), pal.accent)
+	case 2:
+		base = pal.applyFg(base, pal.info)
+	case 3:
+		base = pal.applyFg(base, pal.fg)
+	default:
+		base = pal.applyFg(base, pal.fgMuted)
+	}
+	style, hints := resolveNodeStyle(node, base, ctx)
+	raw := normalizeInlineWhitespace(node.TextContent())
+	if raw == "" {
+		raw = attrOr(node, "title", attrOr(node, "label", ""))
+	}
+	blockW, _ := computeContainerWidths(style, hints, maxWidth, false)
+	if hints.Width > 0 || hints.HasBorder {
+		style = style.Width(blockW)
+	} else {
+		style = style.MaxWidth(maxWidth)
+	}
+	return renderedBlock{text: style.Render(raw)}
+}
+
+func renderLabelBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	pal := ctx.palette
+	iconName := attrOr(node, "icon", attrOr(node, "systemName", ""))
+	text := normalizeInlineWhitespace(node.TextContent())
+	if text == "" {
+		text = attrOr(node, "title", attrOr(node, "label", ""))
+	}
+
+	base := pal.applyFg(lipgloss.NewStyle(), pal.fg)
+	if cStr := attrOr(node, "color", ""); cStr != "" {
+		if c, ok := parseColorValue(cStr); ok {
+			base = pal.applyFg(base, c)
+		}
+	}
+	style, _ := resolveNodeStyle(node, base, ctx)
+	if iconName != "" {
+		glyph := ResolveSystemIcon(iconName, pal.unicode)
+		iconStyled := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent).Render(glyph)
+		if text != "" {
+			return renderedBlock{text: lipgloss.NewStyle().MaxWidth(maxWidth).Render(iconStyled + " " + style.Render(text))}
+		}
+		return renderedBlock{text: iconStyled}
+	}
+	return renderedBlock{text: style.MaxWidth(maxWidth).Render(text)}
 }
 
 // MARK: - Typography
@@ -1049,6 +1601,7 @@ func hasRichInlineChildren(node *fyrebridge.SubtreeNode) bool {
 func renderInlineChildrenBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, parentStyle lipgloss.Style) renderedBlock {
 	var sb strings.Builder
 	var hits []HitRect
+	var boxes []nodeBox
 	curX := 0
 	for _, ch := range node.Children {
 		if ch == nil {
@@ -1066,24 +1619,27 @@ func renderInlineChildrenBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext,
 			var piece renderedBlock
 			switch ch.Tag {
 			case "Span":
-				piece = renderInlineSpanBlock(ch, ctx)
+				piece = attachNodeBox(ch, renderInlineSpanBlock(ch, ctx))
 			case "Badge", "Tag":
-				piece = renderedBlock{text: renderBadge(ch, ctx)}
+				piece = attachNodeBox(ch, renderedBlock{text: renderBadge(ch, ctx)})
 			case "Code":
-				piece = renderedBlock{text: renderInlineCode(ch, ctx)}
+				piece = attachNodeBox(ch, renderedBlock{text: renderInlineCode(ch, ctx)})
 			case "Link":
-				piece = renderLinkBlock(ch, ctx, ctx.Width)
+				piece = attachNodeBox(ch, renderLinkBlock(ch, ctx, ctx.Width))
 			default:
 				piece = renderNodeBlock(ch, ctx, ctx.Width)
 			}
 			if len(piece.hits) > 0 {
 				hits = append(hits, offsetHits(piece.hits, curX, 0)...)
 			}
+			if len(piece.boxes) > 0 {
+				boxes = append(boxes, offsetBoxes(piece.boxes, curX, 0)...)
+			}
 			sb.WriteString(piece.text)
 			curX += lipgloss.Width(piece.text)
 		}
 	}
-	return renderedBlock{text: sb.String(), hits: hits}
+	return renderedBlock{text: sb.String(), hits: hits, boxes: boxes}
 }
 
 func renderInlineSpanBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext) renderedBlock {
@@ -1380,7 +1936,7 @@ func renderButtonBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 	variant := strings.ToLower(attrOr(node, "variant", "secondary"))
 
 	label := strings.TrimSpace(node.TextContent())
@@ -1463,7 +2019,7 @@ func renderTextInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 	label := attrOr(node, "label", "")
 	placeholder := attrOr(node, "placeholder", "Type here...")
 	isPassword := isTruthyExplicit(node, "password") || strings.EqualFold(attrOr(node, "type", ""), "password")
@@ -1559,12 +2115,190 @@ func renderTextInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	return renderedBlock{text: rendered, hits: hits}
 }
 
+func renderTextAreaBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	registerFocusable(node, ctx)
+
+	pal := ctx.palette
+	focused := isFocused(node, ctx)
+	disabled := isARIADisabled(node)
+	sa := NewSafeAttributes(node, ctx)
+	label := attrOr(node, "label", "")
+	placeholder := attrOr(node, "placeholder", "Enter text...")
+
+	val := ""
+	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateText {
+		val = node.ControlState.Text
+	} else if v, ok := node.Attr("value"); ok {
+		val = v
+	} else if txt := strings.TrimSpace(node.TextContent()); txt != "" {
+		val = txt
+	}
+
+	rows := sa.Int("rows", 4, 2, 24)
+	areaW := minInt(maxWidth, sa.Int("width", minInt(maxWidth, 56), 14, maxInt(14, maxWidth)))
+
+	cursor := ""
+	if focused && !disabled {
+		if pal.unicode {
+			cursor = "█"
+		} else {
+			cursor = "_"
+		}
+	}
+
+	var lines []string
+	if val == "" {
+		phStyle := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgSubtle)
+		if focused {
+			curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
+			lines = []string{curStyle.Render(cursor) + phStyle.Render(placeholder)}
+		} else {
+			lines = []string{phStyle.Render(placeholder)}
+		}
+	} else {
+		rawLines := strings.Split(val, "\n")
+		valStyle := pal.applyFg(lipgloss.NewStyle(), pal.fg)
+		if disabled {
+			valStyle = valStyle.Faint(true)
+		}
+		curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
+		for i, ln := range rawLines {
+			if i == len(rawLines)-1 && cursor != "" {
+				lines = append(lines, valStyle.Render(ln)+curStyle.Render(cursor))
+			} else {
+				lines = append(lines, valStyle.Render(ln))
+			}
+		}
+	}
+	for len(lines) < rows {
+		lines = append(lines, "")
+	}
+	if len(lines) > rows {
+		lines = lines[len(lines)-rows:]
+	}
+
+	borderColor := pal.border
+	if focused {
+		borderColor = pal.borderFocus
+	}
+	boxBase := lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(areaW)
+	boxBase = pal.applyBorderFg(boxBase, borderColor)
+	style, hints := resolveNodeStyle(node, boxBase, ctx)
+	if hints.Width > 0 {
+		style = style.Width(minInt(maxWidth, hints.Width))
+	}
+
+	field := style.Render(strings.Join(lines, "\n"))
+	rendered := field
+	if label != "" {
+		lblPrefix := ""
+		if focused {
+			if pal.unicode {
+				lblPrefix = "▸ "
+			} else {
+				lblPrefix = "> "
+			}
+		}
+		lblStyle := pal.applyFg(lipgloss.NewStyle().Bold(focused), pal.fgMuted)
+		if focused {
+			lblStyle = pal.applyFg(lblStyle, pal.borderFocus)
+		}
+		rendered = lipgloss.JoinVertical(lipgloss.Left, lblStyle.Render(lblPrefix+label), field)
+	}
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "textinput",
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
+}
+
+func renderSearchBarBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	registerFocusable(node, ctx)
+
+	pal := ctx.palette
+	focused := isFocused(node, ctx)
+	disabled := isARIADisabled(node)
+	placeholder := attrOr(node, "placeholder", "Search...")
+
+	val := ""
+	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateText {
+		val = node.ControlState.Text
+	} else if v, ok := node.Attr("value"); ok {
+		val = v
+	}
+
+	icon := ResolveSystemIcon("magnifyingglass", pal.unicode)
+	iconRendered := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.info).Render(icon)
+
+	cursor := ""
+	if focused && !disabled {
+		if pal.unicode {
+			cursor = "█"
+		} else {
+			cursor = "_"
+		}
+	}
+
+	var body string
+	if val == "" {
+		phStyle := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgSubtle)
+		if focused {
+			curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
+			body = curStyle.Render(cursor) + phStyle.Render(placeholder)
+		} else {
+			body = phStyle.Render(placeholder)
+		}
+	} else {
+		valStyle := pal.applyFg(lipgloss.NewStyle(), pal.fg)
+		if disabled {
+			valStyle = valStyle.Faint(true)
+		}
+		curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
+		body = valStyle.Render(val) + curStyle.Render(cursor)
+	}
+
+	searchW := minInt(maxWidth, 48)
+	if wAttr, ok := node.Attr("width"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(wAttr)); err == nil && n >= 14 {
+			searchW = minInt(maxWidth, n)
+		}
+	}
+	borderColor := pal.border
+	if focused {
+		borderColor = pal.borderFocus
+	}
+	boxBase := lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(searchW)
+	boxBase = pal.applyBorderFg(boxBase, borderColor)
+	style, hints := resolveNodeStyle(node, boxBase, ctx)
+	if hints.Width > 0 {
+		style = style.Width(minInt(maxWidth, hints.Width))
+	}
+	rendered := style.Render(iconRendered + " " + body)
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "textinput",
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
+}
+
 func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	registerFocusable(node, ctx)
 
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 
 	checked := false
 	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateBool {
@@ -1572,6 +2306,8 @@ func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	} else if v, ok := node.Attr("checked"); ok {
 		checked = isTruthyAttr(v)
 	} else if v, ok := node.Attr("isOn"); ok {
+		checked = isTruthyAttr(v)
+	} else if v, ok := node.Attr("aria-checked"); ok {
 		checked = isTruthyAttr(v)
 	}
 
@@ -1581,7 +2317,22 @@ func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	}
 
 	var glyph string
-	if node.Tag == "Toggle" {
+	switch node.Tag {
+	case "Switch":
+		if pal.unicode {
+			if checked {
+				glyph = pal.applyFg(lipgloss.NewStyle().Bold(true), pal.success).Render("━━● ON ")
+			} else {
+				glyph = pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render("○━━ OFF")
+			}
+		} else {
+			if checked {
+				glyph = "[==O ON ]"
+			} else {
+				glyph = "[O== OFF]"
+			}
+		}
+	case "Toggle":
 		if pal.unicode {
 			if checked {
 				glyph = pal.applyFg(lipgloss.NewStyle().Bold(true), pal.success).Render("● ON ")
@@ -1595,7 +2346,7 @@ func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 				glyph = "[OFF]"
 			}
 		}
-	} else {
+	default:
 		if pal.unicode {
 			if checked {
 				glyph = pal.applyFg(lipgloss.NewStyle().Bold(true), pal.success).Render("[✓]")
@@ -1632,7 +2383,7 @@ func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	var hits []HitRect
 	if node.ID != 0 && !disabled {
 		kind := "checkbox"
-		if node.Tag == "Toggle" {
+		if node.Tag == "Toggle" || node.Tag == "Switch" {
 			kind = "toggle"
 		}
 		w, h := lipgloss.Size(rendered)
@@ -1670,11 +2421,13 @@ func renderRadioGroupBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 		if ch == nil || ch.Kind != fyrebridge.NodeKindElement {
 			continue
 		}
-		if ch.Tag == "RadioItem" {
+		if ch.Tag == "RadioItem" || ch.Tag == "Radio" {
 			itemVal := attrOr(ch, "value", strings.TrimSpace(ch.TextContent()))
 			isSel := itemVal != "" && itemVal == selectedVal
 			if !isSel && selectedVal == "" {
 				if v, ok := ch.Attr("selected"); ok && isTruthyAttr(v) {
+					isSel = true
+				} else if v, ok := ch.Attr("checked"); ok && isTruthyAttr(v) {
 					isSel = true
 				}
 			}
@@ -1694,8 +2447,14 @@ func renderRadioItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
-	if v, ok := node.Attr("selected"); ok && isTruthyAttr(v) {
+	disabled := isARIADisabled(node)
+	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateBool {
+		selected = node.ControlState.Bool
+	} else if v, ok := node.Attr("selected"); ok && isTruthyAttr(v) {
+		selected = true
+	} else if v, ok := node.Attr("checked"); ok && isTruthyAttr(v) {
+		selected = true
+	} else if v, ok := node.Attr("aria-checked"); ok && isTruthyAttr(v) {
 		selected = true
 	}
 
@@ -1745,7 +2504,7 @@ func renderSliderBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 
 	val, minV, maxV := extractNumericRange(node)
 	ratio := 0.0
@@ -1804,7 +2563,7 @@ func renderStepperBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 	val, _, _ := extractNumericRange(node)
 
 	label := attrOr(node, "label", "")
@@ -1881,6 +2640,181 @@ func renderStepperBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	return renderedBlock{text: rendered, hits: hits}
 }
 
+func renderNumberInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	registerFocusable(node, ctx)
+	pal := ctx.palette
+	focused := isFocused(node, ctx)
+	disabled := isARIADisabled(node)
+	val, _, _ := extractNumericRange(node)
+
+	label := attrOr(node, "label", "")
+	unit := attrOr(node, "unit", "")
+	cursor := "  "
+	if focused {
+		if pal.unicode {
+			cursor = pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render("▸ ")
+		} else {
+			cursor = "> "
+		}
+	}
+
+	minus := "[-]"
+	plus := "[+]"
+	if pal.unicode {
+		minus = "[−]"
+	}
+	btnStyle := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg), pal.secondary)
+	if focused {
+		btnStyle = pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true), lipgloss.Color("#0B1120")), pal.borderFocus)
+	}
+	borderColor := pal.border
+	if focused {
+		borderColor = pal.borderFocus
+	}
+	numBox := pal.applyBorderFg(lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1), borderColor)
+	numRendered := numBox.Render(pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent).Render(fmt.Sprintf("%g%s", val, unit)))
+
+	minusRendered := btnStyle.Render(minus)
+	plusRendered := btnStyle.Render(plus)
+
+	row := lipgloss.JoinHorizontal(lipgloss.Center, cursor, minusRendered, " ", numRendered, " ", plusRendered)
+	rendered := row
+	lblH := 0
+	if label != "" {
+		lblStyle := pal.applyFg(lipgloss.NewStyle().Bold(focused), pal.fgMuted)
+		if focused {
+			lblStyle = pal.applyFg(lblStyle, pal.borderFocus)
+		}
+		lblStr := lblStyle.Render(label)
+		lblH = lipgloss.Height(lblStr)
+		rendered = lipgloss.JoinVertical(lipgloss.Left, lblStr, row)
+	}
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = append(hits, HitRect{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "stepper",
+			RowIndex: -1,
+		})
+		minusX := lipgloss.Width(cursor)
+		minusW := lipgloss.Width(minusRendered)
+		plusX := minusX + minusW + 1 + lipgloss.Width(numRendered) + 1
+		plusW := lipgloss.Width(plusRendered)
+		rowH := maxInt(1, h-lblH)
+		if minusX+minusW <= w {
+			hits = append(hits, HitRect{
+				X: minusX, Y: lblH, W: minusW, H: rowH,
+				NodeID:   node.ID,
+				Kind:     "stepper",
+				RowIndex: -1,
+				Action:   "dec",
+			})
+		}
+		if plusX+plusW <= w {
+			hits = append(hits, HitRect{
+				X: plusX, Y: lblH, W: plusW, H: rowH,
+				NodeID:   node.ID,
+				Kind:     "stepper",
+				RowIndex: -1,
+				Action:   "inc",
+			})
+		}
+	}
+	return renderedBlock{text: rendered, hits: hits}
+}
+
+func renderSelectBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	registerFocusable(node, ctx)
+	pal := ctx.palette
+	focused := isFocused(node, ctx)
+	disabled := isARIADisabled(node)
+	label := attrOr(node, "label", "")
+
+	opts := elementChildrenByTag(node, "Option")
+	selectedVal := ""
+	if node.ControlState != nil && len(node.ControlState.Selection) > 0 {
+		selectedVal = node.ControlState.Selection[0]
+	} else {
+		selectedVal = attrOr(node, "value", attrOr(node, "selected", ""))
+	}
+
+	display := attrOr(node, "placeholder", "Select...")
+	for i, opt := range opts {
+		ov := attrOr(opt, "value", strings.TrimSpace(opt.TextContent()))
+		ol := strings.TrimSpace(opt.TextContent())
+		if ol == "" {
+			ol = attrOr(opt, "label", ov)
+		}
+		if selectedVal != "" && ov == selectedVal {
+			display = ol
+			break
+		}
+		if selectedVal == "" && i == 0 {
+			display = ol
+		}
+	}
+
+	chevron := " ▾"
+	if !pal.unicode {
+		chevron = " v"
+	}
+	borderColor := pal.border
+	if focused {
+		borderColor = pal.borderFocus
+	}
+	boxW := minInt(maxWidth, 36)
+	boxBase := pal.applyBorderFg(lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(boxW), borderColor)
+	style, hints := resolveNodeStyle(node, boxBase, ctx)
+	if hints.Width > 0 {
+		style = style.Width(minInt(maxWidth, hints.Width))
+	}
+
+	valStyle := pal.applyFg(lipgloss.NewStyle().Bold(focused), pal.fg)
+	if disabled {
+		valStyle = valStyle.Faint(true)
+	}
+	chevStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent)
+	field := style.Render(valStyle.Render(display) + chevStyle.Render(chevron))
+	rendered := field
+	if label != "" {
+		lblPrefix := ""
+		if focused {
+			if pal.unicode {
+				lblPrefix = "▸ "
+			} else {
+				lblPrefix = "> "
+			}
+		}
+		lblStyle := pal.applyFg(lipgloss.NewStyle().Bold(focused), pal.fgMuted)
+		if focused {
+			lblStyle = pal.applyFg(lblStyle, pal.borderFocus)
+		}
+		rendered = lipgloss.JoinVertical(lipgloss.Left, lblStyle.Render(lblPrefix+label), field)
+	}
+	var hits []HitRect
+	if node.ID != 0 && !disabled {
+		w, h := lipgloss.Size(rendered)
+		hits = []HitRect{{
+			X: 0, Y: 0, W: w, H: h,
+			NodeID:   node.ID,
+			Kind:     "button",
+			RowIndex: -1,
+		}}
+	}
+	return renderedBlock{text: rendered, hits: hits}
+}
+
+func renderOptionBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	pal := ctx.palette
+	label := strings.TrimSpace(node.TextContent())
+	if label == "" {
+		label = attrOr(node, "label", attrOr(node, "value", "Option"))
+	}
+	return renderedBlock{text: pal.applyFg(lipgloss.NewStyle().MaxWidth(maxWidth), pal.fg).Render("• " + label)}
+}
+
 func renderTabsBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
 	tabs := elementChildrenByTag(node, "Tab")
@@ -1916,7 +2850,7 @@ func renderTabsBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 		lbl := attrOr(tab, "label", attrOr(tab, "title", fmt.Sprintf("Tab %d", i+1)))
 		isAct := i == activeIdx
 		isFoc := isFocused(tab, ctx)
-		disabled := tab.InteractionStates.Has(fyrebridge.InteractionDisabled)
+		disabled := isARIADisabled(tab)
 
 		s := lipgloss.NewStyle().Padding(0, 1)
 		if isAct {
@@ -1974,7 +2908,14 @@ func renderLinkBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
+
+	if _, hasHref := node.Attr("href"); hasHref {
+		sa := NewSafeAttributes(node, ctx)
+		if _, safe := sa.URL("href", ctx.BaseURL, false); !safe {
+			disabled = true
+		}
+	}
 
 	label := strings.TrimSpace(node.TextContent())
 	if label == "" {
@@ -2054,7 +2995,7 @@ func renderListItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 
 	primary := strings.TrimSpace(node.TextContent())
 	if primary == "" {
@@ -2115,7 +3056,7 @@ func renderTableBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 	registerFocusable(node, ctx)
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
-	disabled := node.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	disabled := isARIADisabled(node)
 
 	var headers []string
 	if hAttr := attrOr(node, "headers", ""); hAttr != "" {
@@ -2276,6 +3217,9 @@ func firstTableRowProbe(cells []string) string {
 func renderProgress(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
 	pal := ctx.palette
 	val, minV, maxV := extractNumericRange(node)
+	if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
+		val = ctx.Transitions.Step(node.ID, val, ctx.Tick, ctx.Profile.ReducedMotion)
+	}
 	ratio := 0.0
 	if maxV > minV {
 		ratio = (val - minV) / (maxV - minV)
@@ -2312,6 +3256,70 @@ func renderProgress(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 		return lblStyle.Render(label) + "  " + renderedBar
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, lblStyle.Render(label), renderedBar)
+}
+
+func renderLineGauge(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
+	pal := ctx.palette
+	val, minV, maxV := extractNumericRange(node)
+	if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
+		val = ctx.Transitions.Step(node.ID, val, ctx.Tick, ctx.Profile.ReducedMotion)
+	}
+	ratio := 0.0
+	if maxV > minV {
+		ratio = (val - minV) / (maxV - minV)
+	}
+	ratio = clampFloat(ratio, 0, 1)
+
+	label := attrOr(node, "label", "")
+	pctText := fmt.Sprintf(" %3.0f%%", ratio*100)
+	trackW := maxWidth - lipgloss.Width(pctText)
+	if label != "" {
+		trackW -= lipgloss.Width(label) + 2
+	}
+	if trackW < 8 {
+		trackW = 8
+	}
+	if trackW > 46 {
+		trackW = 46
+	}
+
+	filledN := int(math.Round(ratio * float64(trackW)))
+	if filledN > trackW {
+		filledN = trackW
+	}
+	emptyN := trackW - filledN
+
+	fillCh, headCh, emptyCh := "━", "╸", "─"
+	if !pal.unicode {
+		fillCh, headCh, emptyCh = "=", ">", "-"
+	}
+
+	var filledStr, emptyStr string
+	if filledN > 0 && emptyN > 0 {
+		filledStr = strings.Repeat(fillCh, filledN-1) + headCh
+	} else {
+		filledStr = strings.Repeat(fillCh, filledN)
+	}
+	emptyStr = strings.Repeat(emptyCh, emptyN)
+
+	fillColor := pal.accent
+	if cStr := attrOr(node, "color", ""); cStr != "" {
+		if parsed, ok := parseColorValue(cStr); ok {
+			fillColor = parsed
+		}
+	}
+	gauge := pal.applyFg(lipgloss.NewStyle().Bold(true), fillColor).Render(filledStr) +
+		pal.applyFg(lipgloss.NewStyle(), pal.border).Render(emptyStr) +
+		pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(pctText)
+
+	if label == "" {
+		return lipgloss.NewStyle().MaxWidth(maxWidth).Render(gauge)
+	}
+	lblRendered := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(label)
+	if lipgloss.Width(lblRendered)+lipgloss.Width(gauge)+2 <= maxWidth {
+		return lblRendered + "  " + gauge
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, lblRendered, gauge)
 }
 
 func renderSparkline(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
@@ -2578,6 +3586,8 @@ func renderAnimatedCounter(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 	display := target
 	if !ctx.Profile.ReducedMotion && isTruthyExplicit(node, "live") {
 		display = target + float64(ctx.Tick%100)
+	} else if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
+		display = ctx.Transitions.Step(node.ID, target, ctx.Tick, ctx.Profile.ReducedMotion)
 	}
 	prefix := attrOr(node, "prefix", "")
 	suffix := attrOr(node, "suffix", "")
@@ -2777,13 +3787,121 @@ func compositeCenteredBlock(base string, overlay renderedBlock, width, height in
 		lipgloss.NewLayer(base).X(0).Y(0).Z(0),
 		lipgloss.NewLayer(overlay.text).X(x).Y(y).Z(10),
 	)
+	shiftedBoxes := offsetBoxes(overlay.boxes, x, y)
+	for i := range shiftedBoxes {
+		shiftedBoxes[i].ZOrder += 10
+	}
 	return renderedBlock{
-		text: comp.Render(),
-		hits: offsetHits(overlay.hits, x, y),
+		text:  comp.Render(),
+		hits:  offsetHits(overlay.hits, x, y),
+		boxes: shiftedBoxes,
 	}
 }
 
-// MARK: - HitRect & Block Composition Helpers
+// MARK: - HitRect, Geometry Box & Block Composition Helpers
+
+func clampRenderedText(rendered string) string {
+	plain := strings.TrimSpace(ansi.Strip(rendered))
+	if len(plain) > 256 {
+		return plain[:256]
+	}
+	return plain
+}
+
+func attachNodeBox(node *fyrebridge.SubtreeNode, blk renderedBlock) renderedBlock {
+	if node == nil || node.ID == 0 || (blk.text == "" && len(blk.boxes) == 0) {
+		return blk
+	}
+	for _, b := range blk.boxes {
+		if b.NodeID == node.ID {
+			return blk
+		}
+	}
+	w, h := lipgloss.Size(blk.text)
+	self := nodeBox{
+		NodeID:       node.ID,
+		X:            0,
+		Y:            0,
+		W:            w,
+		H:            h,
+		RenderedText: clampRenderedText(blk.text),
+	}
+	boxes := make([]nodeBox, 0, len(blk.boxes)+1)
+	boxes = append(boxes, self)
+	boxes = append(boxes, blk.boxes...)
+	blk.boxes = boxes
+	return blk
+}
+
+func offsetBoxes(boxes []nodeBox, dx, dy int) []nodeBox {
+	if len(boxes) == 0 {
+		return nil
+	}
+	out := make([]nodeBox, len(boxes))
+	for i, b := range boxes {
+		b.X += dx
+		b.Y += dy
+		out[i] = b
+	}
+	return out
+}
+
+func clipBoxes(boxes []nodeBox, scrollOffset, visibleHeight int) []nodeBox {
+	if len(boxes) == 0 || visibleHeight <= 0 {
+		return nil
+	}
+	out := make([]nodeBox, 0, len(boxes))
+	for _, b := range boxes {
+		y0 := b.Y - scrollOffset
+		y1 := y0 + b.H
+		if y1 <= 0 || y0 >= visibleHeight {
+			continue
+		}
+		if y0 < 0 {
+			y0 = 0
+		}
+		if y1 > visibleHeight {
+			y1 = visibleHeight
+		}
+		b.Y = y0
+		b.H = y1 - y0
+		if b.H > 0 && b.W > 0 {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func clampBoxesToBounds(boxes []nodeBox, maxW, maxH int) []nodeBox {
+	if len(boxes) == 0 {
+		return nil
+	}
+	out := make([]nodeBox, 0, len(boxes))
+	for _, b := range boxes {
+		x0, y0 := b.X, b.Y
+		x1, y1 := b.X+b.W, b.Y+b.H
+		if x0 < 0 {
+			x0 = 0
+		}
+		if y0 < 0 {
+			y0 = 0
+		}
+		if maxW > 0 && x1 > maxW {
+			x1 = maxW
+		}
+		if maxH > 0 && y1 > maxH {
+			y1 = maxH
+		}
+		if x1 > x0 && y1 > y0 {
+			b.X = x0
+			b.Y = y0
+			b.W = x1 - x0
+			b.H = y1 - y0
+			out = append(out, b)
+		}
+	}
+	return out
+}
 
 func offsetHits(hits []HitRect, dx, dy int) []HitRect {
 	if len(hits) == 0 {
@@ -2896,15 +4014,15 @@ func styleContentOffset(style lipgloss.Style, inner string) (dx, dy int) {
 
 func wrapStyleBlock(style lipgloss.Style, inner renderedBlock) renderedBlock {
 	rendered := style.Render(inner.text)
-	if len(inner.hits) == 0 {
+	if len(inner.hits) == 0 && len(inner.boxes) == 0 {
 		return renderedBlock{text: rendered}
 	}
 	dx, dy := styleContentOffset(style, inner.text)
-	shifted := offsetHits(inner.hits, dx, dy)
 	outW, outH := lipgloss.Size(rendered)
 	return renderedBlock{
-		text: rendered,
-		hits: clampHitsToBounds(shifted, outW, outH),
+		text:  rendered,
+		hits:  clampHitsToBounds(offsetHits(inner.hits, dx, dy), outW, outH),
+		boxes: clampBoxesToBounds(offsetBoxes(inner.boxes, dx, dy), outW, outH),
 	}
 }
 
@@ -2924,6 +4042,7 @@ func joinVerticalBlocks(align lipgloss.Position, gap int, blocks []renderedBlock
 	}
 
 	var hits []HitRect
+	var boxes []nodeBox
 	parts := make([]string, 0, len(blocks)*2)
 	spacer := ""
 	if gap > 0 {
@@ -2938,7 +4057,7 @@ func joinVerticalBlocks(align lipgloss.Position, gap int, blocks []renderedBlock
 		}
 		parts = append(parts, b.text)
 
-		if len(b.hits) > 0 {
+		if len(b.hits) > 0 || len(b.boxes) > 0 {
 			bw := lipgloss.Width(b.text)
 			dx := 0
 			if w := maxW - bw; w > 0 {
@@ -2951,14 +4070,20 @@ func joinVerticalBlocks(align lipgloss.Position, gap int, blocks []renderedBlock
 					dx = int(math.Round(float64(w) * float64(align)))
 				}
 			}
-			hits = append(hits, offsetHits(b.hits, dx, curY)...)
+			if len(b.hits) > 0 {
+				hits = append(hits, offsetHits(b.hits, dx, curY)...)
+			}
+			if len(b.boxes) > 0 {
+				boxes = append(boxes, offsetBoxes(b.boxes, dx, curY)...)
+			}
 		}
 		curY += strings.Count(b.text, "\n") + 1
 	}
 
 	return renderedBlock{
-		text: lipgloss.JoinVertical(align, parts...),
-		hits: hits,
+		text:  lipgloss.JoinVertical(align, parts...),
+		hits:  hits,
+		boxes: boxes,
 	}
 }
 
@@ -2980,6 +4105,7 @@ func joinHorizontalBlocksWithGap(blocks []renderedBlock, gap int, align lipgloss
 	}
 
 	var hits []HitRect
+	var boxes []nodeBox
 	curX := 0
 	for i, b := range blocks {
 		if i > 0 && gap > 0 {
@@ -2987,7 +4113,7 @@ func joinHorizontalBlocksWithGap(blocks []renderedBlock, gap int, align lipgloss
 		}
 		bw := lipgloss.Width(b.text)
 		bh := strings.Count(b.text, "\n") + 1
-		if len(b.hits) > 0 {
+		if len(b.hits) > 0 || len(b.boxes) > 0 {
 			dy := 0
 			if extra := maxH - bh; extra > 0 {
 				switch align {
@@ -2999,14 +4125,20 @@ func joinHorizontalBlocksWithGap(blocks []renderedBlock, gap int, align lipgloss
 					dy = int(math.Round(float64(extra) * float64(align)))
 				}
 			}
-			hits = append(hits, offsetHits(b.hits, curX, dy)...)
+			if len(b.hits) > 0 {
+				hits = append(hits, offsetHits(b.hits, curX, dy)...)
+			}
+			if len(b.boxes) > 0 {
+				boxes = append(boxes, offsetBoxes(b.boxes, curX, dy)...)
+			}
 		}
 		curX += bw
 	}
 
 	return renderedBlock{
-		text: joinHorizontalWithGap(texts, gap, align),
-		hits: hits,
+		text:  joinHorizontalWithGap(texts, gap, align),
+		hits:  hits,
+		boxes: boxes,
 	}
 }
 
@@ -3041,7 +4173,7 @@ func wrapHorizontalBlocks(items []renderedBlock, maxWidth, gap int, align lipglo
 
 func placeBlock(width, height int, hPos, vPos lipgloss.Position, b renderedBlock) renderedBlock {
 	rendered := lipgloss.Place(width, height, hPos, vPos, b.text)
-	if len(b.hits) == 0 {
+	if len(b.hits) == 0 && len(b.boxes) == 0 {
 		return renderedBlock{text: rendered}
 	}
 	cw, ch := lipgloss.Size(b.text)
@@ -3070,8 +4202,9 @@ func placeBlock(width, height int, hPos, vPos lipgloss.Position, b renderedBlock
 		}
 	}
 	return renderedBlock{
-		text: rendered,
-		hits: offsetHits(b.hits, dx, dy),
+		text:  rendered,
+		hits:  offsetHits(b.hits, dx, dy),
+		boxes: offsetBoxes(b.boxes, dx, dy),
 	}
 }
 

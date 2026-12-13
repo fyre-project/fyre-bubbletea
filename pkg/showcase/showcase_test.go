@@ -1,11 +1,13 @@
 package showcase
 
 import (
+	"image/color"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 
 	"dev.fyre.bubbletea/pkg/fyrebridge"
@@ -36,10 +38,10 @@ func activateByDOMID(t *testing.T, ctrl *ShowcaseController, domID string) {
 	}
 }
 
-func TestAll14RoutesRenderWithZeroDiagnostics(t *testing.T) {
+func TestAll16RoutesRenderWithZeroDiagnostics(t *testing.T) {
 	routes := Routes()
-	if len(routes) != 14 {
-		t.Fatalf("expected exactly 14 showcase routes, got %d", len(routes))
+	if len(routes) != 16 {
+		t.Fatalf("expected exactly 16 showcase routes, got %d", len(routes))
 	}
 
 	ctrl := newTestController(t, "/counter")
@@ -338,7 +340,7 @@ func TestResponsiveWideVsNarrowAndSourceInspector(t *testing.T) {
 	if strings.Contains(narrow, "fyre bubbletea") {
 		t.Fatalf("narrow 64x22 layout should collapse sidebar, but found sidebar header:\n%s", narrow)
 	}
-	if !strings.Contains(narrow, "[03/14] VSS 1.0 Core") {
+	if !strings.Contains(narrow, "[03/16] VSS 1.0 Core") {
 		t.Fatalf("narrow layout missing compact top route bar:\n%s", narrow)
 	}
 	for i, line := range strings.Split(narrow, "\n") {
@@ -502,10 +504,10 @@ func TestMouseClickCounterFormsVSSControlsSidebarAndWheel(t *testing.T) {
 	ctrl := newTestController(t, "/counter")
 	model := NewAppModel(ctrl, "/counter", 120, 36)
 
-	// 1. Verify View() enables Bubble Tea v2 MouseModeCellMotion.
+	// 1. Verify View() enables Bubble Tea v2 MouseModeAllMotion for live hover tracking.
 	v := model.View()
-	if v.MouseMode != tea.MouseModeCellMotion {
-		t.Fatalf("View().MouseMode = %v, want MouseModeCellMotion", v.MouseMode)
+	if v.MouseMode != tea.MouseModeAllMotion {
+		t.Fatalf("View().MouseMode = %v, want MouseModeAllMotion", v.MouseMode)
 	}
 
 	// 2. /counter: click "+1" button on screen -> increments Counter 0 -> 1 AND focuses btn-inc-1 + canvas pane!
@@ -728,6 +730,147 @@ func TestMouseClickCounterFormsVSSControlsSidebarAndWheel(t *testing.T) {
 	narrowModel = sendLeftClick(narrowModel, prevX, prevY)
 	if ctrl.Session.CurrentURL() != "/counter" {
 		t.Fatalf("narrow URL after clicking ◀ = %q, want /counter", ctrl.Session.CurrentURL())
+	}
+}
+
+func TestPhase5ShowcaseMediaIndicatorsCanvasInspectorCopyHoverPasteAndTermEnv(t *testing.T) {
+	// 1. /charts renders Braille & HalfBlock <Canvas> cleanly.
+	ctrl := newTestController(t, "/charts")
+	chartRes := fyrebubbletea.RenderSession(ctrl.Engine, ctrl.Session, 92, 34, 2)
+	if len(chartRes.Diagnostics) != 0 {
+		t.Fatalf("/charts diagnostics = %+v", chartRes.Diagnostics)
+	}
+	chartPlain := ansi.Strip(chartRes.Content)
+	if !strings.Contains(chartPlain, "Braille Canvas") || !strings.Contains(chartPlain, "HalfBlock Canvas") {
+		t.Fatalf("/charts missing Braille/HalfBlock Canvas titles:\n%s", chartPlain)
+	}
+
+	// 2. /media renders AsyncImage halfblock -> ascii toggle and system icons.
+	if err := ctrl.Navigate("/media"); err != nil {
+		t.Fatalf("Navigate(/media): %v", err)
+	}
+	mediaRes := fyrebubbletea.RenderSession(ctrl.Engine, ctrl.Session, 92, 32, 0)
+	if len(mediaRes.Diagnostics) != 0 {
+		t.Fatalf("/media diagnostics = %+v", mediaRes.Diagnostics)
+	}
+	mediaPlain := ansi.Strip(mediaRes.Content)
+	if !strings.Contains(mediaPlain, "AsyncImage Terminal Raster") || !strings.Contains(mediaPlain, "Fyre Gradient Asset") || !strings.Contains(mediaPlain, "Alt-Text Graceful Fallback") {
+		t.Fatalf("/media missing expected AsyncImage/icon content:\n%s", mediaPlain)
+	}
+	activateByDOMID(t, ctrl, "media-toggle-mode")
+	if got := ctrl.StateSnapshot().MediaMode; got != "ascii" {
+		t.Fatalf("MediaMode after toggle = %q, want ascii", got)
+	}
+
+	// 3. /indicators renders LineGauge, Switch, Badges, Spinners & aria-live announcements.
+	if err := ctrl.Navigate("/indicators"); err != nil {
+		t.Fatalf("Navigate(/indicators): %v", err)
+	}
+	indRes := fyrebubbletea.RenderSession(ctrl.Engine, ctrl.Session, 92, 32, 3)
+	if len(indRes.Diagnostics) != 0 {
+		t.Fatalf("/indicators diagnostics = %+v", indRes.Diagnostics)
+	}
+	if len(indRes.LiveAnnouncements) == 0 || !strings.Contains(indRes.LiveAnnouncements[0].Text, "healthy") {
+		t.Fatalf("expected aria-live announcement on /indicators, got %+v", indRes.LiveAnnouncements)
+	}
+	activateByDOMID(t, ctrl, "ind-pulse")
+	if ctrl.StateSnapshot().IndicatorCPU != 94 {
+		t.Fatalf("IndicatorCPU after pulse = %g, want 94", ctrl.StateSnapshot().IndicatorCPU)
+	}
+	activateByDOMID(t, ctrl, "ind-switch")
+	if ctrl.StateSnapshot().IndicatorAlertSwitch {
+		t.Fatalf("expected IndicatorAlertSwitch toggled to false")
+	}
+
+	// 4. Source Inspector syntax highlighting + clickable [Copy] OSC-52 capability!
+	model := NewAppModel(ctrl, "/indicators", 120, 36)
+	updated, _ := model.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
+	model = updated.(*AppModel)
+
+	rawANSI := model.RenderHeadless(120, 36, false)
+	if !strings.Contains(rawANSI, "\x1b[") {
+		t.Fatalf("expected ANSI syntax highlighting in Source Inspector")
+	}
+	plainInsp := ansi.Strip(rawANSI)
+	if !strings.Contains(plainInsp, "[Copy]") {
+		t.Fatalf("expected [Copy] button in Source Inspector:\n%s", plainInsp)
+	}
+	copyX, copyY := findTextCell(t, plainInsp, "[Copy]")
+	model = sendLeftClick(model, copyX, copyY)
+
+	if got := ctrl.Engine.Clipboard().ReadText(); !strings.Contains(got, "<!doctype bubbletea+vml>") {
+		t.Fatalf("OSC-52 clipboard buffer missing VML source after [Copy]: %q", got)
+	}
+	if seq := ctrl.Engine.Clipboard().LastSequence(); !strings.HasPrefix(seq, "\x1b]52;c;") {
+		t.Fatalf("expected OSC-52 escape sequence, got %q", seq)
+	}
+	copiedFrame := model.RenderHeadless(120, 36, true)
+	if !strings.Contains(copiedFrame, "[Copied!]") {
+		t.Fatalf("expected [Copied!] confirmation badge in Source Inspector")
+	}
+	// Close inspector
+	updated, _ = model.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	model = updated.(*AppModel)
+
+	// 5. Live Hover via MouseMotionMsg on /counter!
+	if err := ctrl.Navigate("/counter"); err != nil {
+		t.Fatalf("Navigate(/counter): %v", err)
+	}
+	var hoverEvents []fyrebridge.HoverEvent
+	unsub := ctrl.Host.OnInput(func(_ fyrebridge.TabID, ev fyrebridge.InputEvent) {
+		if h, ok := ev.(fyrebridge.HoverEvent); ok {
+			hoverEvents = append(hoverEvents, h)
+		}
+	})
+	defer unsub()
+
+	frame := model.RenderHeadless(120, 36, true)
+	incX, incY := findTextCell(t, frame, "+1")
+	updated, _ = model.Update(tea.MouseMotionMsg{X: incX, Y: incY})
+	model = updated.(*AppModel)
+	if len(hoverEvents) == 0 || !hoverEvents[len(hoverEvents)-1].Hovering {
+		t.Fatalf("expected HoverEvent{Hovering: true} on MouseMotionMsg over +1, got %+v", hoverEvents)
+	}
+
+	// 6. PasteMsg -> IMEEvent on /forms!
+	if err := ctrl.Navigate("/forms"); err != nil {
+		t.Fatalf("Navigate(/forms): %v", err)
+	}
+	model.pane = paneCanvas
+	nameNode := ctrl.Session.Store.FindByAttrID("form-name")
+	ctrl.Engine.SetFocus(ctrl.Session.ID, nameNode.ID)
+	var imeEvents []fyrebridge.IMEEvent
+	unsubIME := ctrl.Host.OnInput(func(_ fyrebridge.TabID, ev fyrebridge.InputEvent) {
+		if im, ok := ev.(fyrebridge.IMEEvent); ok {
+			imeEvents = append(imeEvents, im)
+		}
+	})
+	defer unsubIME()
+
+	updated, _ = model.Update(tea.PasteMsg{Content: " (Pasted)"})
+	model = updated.(*AppModel)
+	if len(imeEvents) == 0 || imeEvents[0].Text != " (Pasted)" {
+		t.Fatalf("expected IMEEvent from PasteMsg, got %+v", imeEvents)
+	}
+	if !strings.HasSuffix(ctrl.StateSnapshot().FormName, " (Pasted)") {
+		t.Fatalf("expected pasted text appended to FormName, got %q", ctrl.StateSnapshot().FormName)
+	}
+
+	// 7. Bubble Tea v2 live terminal query messages (OSC-11 light bg, color profile, kbd enhancements).
+	updated, _ = model.Update(tea.BackgroundColorMsg{Color: color.RGBA{R: 250, G: 250, B: 250, A: 255}})
+	model = updated.(*AppModel)
+	if got := ctrl.Engine.Profile().ColorScheme; got != fyrebridge.ColorSchemeLight {
+		t.Fatalf("ColorScheme after light BackgroundColorMsg = %q, want light", got)
+	}
+	updated, _ = model.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI256})
+	model = updated.(*AppModel)
+	if got := ctrl.Engine.Profile().ColorDepth; got != fyrebridge.ColorDepth256 {
+		t.Fatalf("ColorDepth after ANSI256 ColorProfileMsg = %q, want 256", got)
+	}
+	updated, _ = model.Update(tea.KeyboardEnhancementsMsg{Flags: 3})
+	model = updated.(*AppModel)
+	if got := ctrl.Engine.Profile().KeyboardEnhancements; got != 3 {
+		t.Fatalf("KeyboardEnhancements = %d, want 3", got)
 	}
 }
 

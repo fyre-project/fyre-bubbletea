@@ -101,18 +101,20 @@ func ParseColorScheme(raw string) (ColorScheme, bool) {
 // negotiated via RFC 9110 `Accept: text/bubbletea+vml; ...` and queried by
 // VSS `@media (...)` rules.
 type ClientProfile struct {
-	Dialect       string
-	Target        TerminalTarget
-	ColorDepth    ColorDepth
-	ColorScheme   ColorScheme
-	Cols          int
-	Rows          int
-	Unicode       bool
-	Mouse         bool
-	Locale        string
-	OS            string
-	Term          string
-	ReducedMotion bool
+	Dialect              string
+	Target               TerminalTarget
+	ColorDepth           ColorDepth
+	ColorScheme          ColorScheme
+	Cols                 int
+	Rows                 int
+	Unicode              bool
+	Mouse                bool
+	Locale               string
+	OS                   string
+	Term                 string
+	ReducedMotion        bool
+	HighContrast         bool
+	KeyboardEnhancements int
 }
 
 // DefaultClientProfile returns a sensible default Bubble Tea desktop terminal profile.
@@ -200,7 +202,35 @@ func DetectClientProfile() ClientProfile {
 		p.ReducedMotion = true
 	}
 
+	if hc := strings.ToLower(strings.TrimSpace(os.Getenv("HIGH_CONTRAST"))); hc == "1" || hc == "true" {
+		p.HighContrast = true
+	}
+
+	// Detect dark/light color scheme fallback from COLORFGBG (e.g. "0;15" -> light, "15;0" -> dark).
+	if scheme, ok := detectColorSchemeFromCOLORFGBG(os.Getenv("COLORFGBG")); ok {
+		p.ColorScheme = scheme
+	}
+
 	return p
+}
+
+func detectColorSchemeFromCOLORFGBG(raw string) (ColorScheme, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	parts := strings.Split(trimmed, ";")
+	bgStr := strings.TrimSpace(parts[len(parts)-1])
+	bg, err := strconv.Atoi(bgStr)
+	if err != nil || bg < 0 {
+		return "", false
+	}
+	// ANSI color 7 (light gray/white) and 9..15 (bright colors, especially 15 white)
+	// indicate a light terminal background; 0..6 and 8 indicate dark.
+	if bg == 7 || (bg >= 9 && bg <= 15) {
+		return ColorSchemeLight, true
+	}
+	return ColorSchemeDark, true
 }
 
 // AcceptHeader formats p as an RFC 9110 `Accept` header value for `text/bubbletea+vml`
@@ -270,6 +300,12 @@ func clientProfileToWire(p ClientProfile) wireClientProfile {
 		params = append(params, wireKV{Key: "term", Value: stripHeaderCtl(term)})
 	}
 	params = append(params, wireKV{Key: "reduced-motion", Value: strconv.FormatBool(p.ReducedMotion)})
+	if p.HighContrast {
+		params = append(params, wireKV{Key: "high-contrast", Value: "true"})
+	}
+	if p.KeyboardEnhancements > 0 {
+		params = append(params, wireKV{Key: "kbd-enhancements", Value: strconv.Itoa(p.KeyboardEnhancements)})
+	}
 
 	return wireClientProfile{
 		Dialect:   Dialect,
@@ -328,6 +364,14 @@ func clientProfileFromWire(wp wireClientProfile) ClientProfile {
 		case "reduced-motion":
 			if b, valid := parseStrictBoolParam(v); valid {
 				p.ReducedMotion = b
+			}
+		case "high-contrast":
+			if b, valid := parseStrictBoolParam(v); valid {
+				p.HighContrast = b
+			}
+		case "kbd-enhancements":
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+				p.KeyboardEnhancements = n
 			}
 		}
 	}

@@ -453,6 +453,59 @@ type ClearStylesOp struct {
 
 func (ClearStylesOp) renderOp() {}
 
+// ScrollAnchor selects where ScrollIntoViewOp positions the target node inside
+// its scroll container (aligned 1:1 with `crane-mock` ScrollAnchor).
+type ScrollAnchor uint8
+
+const (
+	ScrollAnchorTop ScrollAnchor = iota
+	ScrollAnchorCenter
+	ScrollAnchorBottom
+	ScrollAnchorLeading
+	ScrollAnchorTrailing
+	ScrollAnchorNearest
+)
+
+// String returns the canonical name of a.
+func (a ScrollAnchor) String() string {
+	switch a {
+	case ScrollAnchorTop:
+		return "top"
+	case ScrollAnchorCenter:
+		return "center"
+	case ScrollAnchorBottom:
+		return "bottom"
+	case ScrollAnchorLeading:
+		return "leading"
+	case ScrollAnchorTrailing:
+		return "trailing"
+	case ScrollAnchorNearest:
+		return "nearest"
+	default:
+		return "nearest"
+	}
+}
+
+// ScrollToOp scrolls NodeID (or the root viewport when NodeID == 0) to (X, Y).
+type ScrollToOp struct {
+	NodeID   NodeID
+	X        float64
+	Y        float64
+	Animated bool
+}
+
+func (ScrollToOp) renderOp() {}
+
+// ScrollIntoViewOp scrolls the enclosing viewport so NodeID becomes visible
+// according to Anchor.
+type ScrollIntoViewOp struct {
+	NodeID   NodeID
+	Anchor   ScrollAnchor
+	Animated bool
+}
+
+func (ScrollIntoViewOp) renderOp() {}
+
 // IntPtr returns a pointer to v (useful for InsertChildOp.Index).
 func IntPtr(v int) *int {
 	return &v
@@ -557,6 +610,50 @@ type HoverEvent struct {
 
 func (HoverEvent) inputEvent() {}
 
+// IMEPhase classifies an input method composition or bracketed-paste event phase.
+type IMEPhase uint8
+
+const (
+	IMEPhaseStart IMEPhase = iota
+	IMEPhaseUpdate
+	IMEPhaseEnd
+)
+
+// String returns the canonical wire name for p.
+func (p IMEPhase) String() string {
+	switch p {
+	case IMEPhaseStart:
+		return "start"
+	case IMEPhaseUpdate:
+		return "update"
+	case IMEPhaseEnd:
+		return "end"
+	default:
+		return "unknown"
+	}
+}
+
+// IMEEvent delivers IME composition or terminal bracketed-paste text for NodeID.
+type IMEEvent struct {
+	NodeID NodeID
+	Phase  IMEPhase
+	Text   string
+}
+
+func (IMEEvent) inputEvent() {}
+
+// AttributeMutationEvent reports a two-way `$binding` attribute mutation from
+// a native control back to the host.
+type AttributeMutationEvent struct {
+	NodeID    NodeID
+	Name      string
+	Value     *string
+	EventName string
+	Detail    string
+}
+
+func (AttributeMutationEvent) inputEvent() {}
+
 // DialogKind identifies the kind of modal dialog requested by the host.
 type DialogKind uint8
 
@@ -604,6 +701,9 @@ const (
 	NavigationStarted NavigationEventKind = iota
 	NavigationCommitted
 	NavigationFailed
+	NavigationSameDocumentPush
+	NavigationSameDocumentReplace
+	NavigationSameDocumentTraverse
 )
 
 // String returns the canonical wire name for k.
@@ -615,6 +715,12 @@ func (k NavigationEventKind) String() string {
 		return "committed"
 	case NavigationFailed:
 		return "failed"
+	case NavigationSameDocumentPush:
+		return "same-document-push"
+	case NavigationSameDocumentReplace:
+		return "same-document-replace"
+	case NavigationSameDocumentTraverse:
+		return "same-document-traverse"
 	default:
 		return "unknown"
 	}
@@ -628,7 +734,29 @@ const (
 	PresentationReplace
 	PresentationModal
 	PresentationPopToRoot
+	PresentationSheet
+	PresentationFullScreenCover
 )
+
+// String returns the canonical presentation hint name.
+func (h PresentationHint) String() string {
+	switch h {
+	case PresentationPush:
+		return "push"
+	case PresentationReplace:
+		return "replace"
+	case PresentationModal:
+		return "modal"
+	case PresentationPopToRoot:
+		return "pop-to-root"
+	case PresentationSheet:
+		return "sheet"
+	case PresentationFullScreenCover:
+		return "full-screen-cover"
+	default:
+		return "push"
+	}
+}
 
 // NavigationEvent describes a tab navigation lifecycle transition.
 type NavigationEvent struct {
@@ -653,11 +781,14 @@ const (
 	ConnectionConnected
 	ConnectionDisconnected
 	ConnectionError
+	ConnectionLaunch
 )
 
 // String returns the canonical wire name for k.
 func (k ConnectionStateKind) String() string {
 	switch k {
+	case ConnectionLaunch:
+		return "launch"
 	case ConnectionConnecting:
 		return "connecting"
 	case ConnectionConnected:
@@ -684,7 +815,7 @@ type ConnectionState struct {
 // for this connection state, or ("", false) when connected.
 func (c ConnectionState) LifecycleTemplateKind() (LifecycleTemplateKind, bool) {
 	switch c.Kind {
-	case ConnectionConnecting:
+	case ConnectionLaunch, ConnectionConnecting:
 		return LifecycleConnecting, true
 	case ConnectionDisconnected:
 		return LifecycleDisconnected, true
@@ -697,6 +828,136 @@ func (c ConnectionState) LifecycleTemplateKind() (LifecycleTemplateKind, bool) {
 		return "", false
 	}
 }
+
+// MARK: - Dialect Manifest, DevTools, Preferences, Reachability & Console (crane-mock v0.2.0)
+
+// ControlStateSchema identifies the control state schema declared in a DialectManifest.
+type ControlStateSchema uint8
+
+const (
+	ControlStateSchemaNone      ControlStateSchema = 0
+	ControlStateSchemaText      ControlStateSchema = 1
+	ControlStateSchemaChecked   ControlStateSchema = 2
+	ControlStateSchemaSelection ControlStateSchema = 3
+	ControlStateSchemaNumeric   ControlStateSchema = 4
+	ControlStateSchemaDate      ControlStateSchema = 5
+	ControlStateSchemaMultiDate ControlStateSchema = 6
+	ControlStateSchemaColor     ControlStateSchema = 7
+)
+
+// ElementDefinitionSpec describes a dialect or custom element registered in a
+// DialectManifest (aligned 1:1 with `FYRE_WIRE_V1` ElementDefinitionSpec).
+type ElementDefinitionSpec struct {
+	TagName                  string             `json:"tagName"`
+	ObservedAttributes       []string           `json:"observedAttributes,omitempty"`
+	FormAssociated           bool               `json:"formAssociated,omitempty"`
+	ControlStateSchema       ControlStateSchema `json:"controlStateSchema,omitempty"`
+	DefaultARIARole          string             `json:"defaultAriaRole,omitempty"`
+	TemplateSlots            []string           `json:"templateSlots,omitempty"`
+	ContextSpecificModifiers bool               `json:"contextSpecificModifiers,omitempty"`
+	JSProperties             []string           `json:"jsProperties,omitempty"`
+	JSMethods                []string           `json:"jsMethods,omitempty"`
+	DispatchedEvents         []string           `json:"dispatchedEvents,omitempty"`
+}
+
+// DialectManifest publishes a Fyre client's full dialect schema, elements,
+// modifiers, native functions, and capability IDs at boot time (`FYRE_WIRE_V1`).
+type DialectManifest struct {
+	Dialect         string                  `json:"dialect"`
+	ContentType     string                  `json:"contentType"`
+	VSSMediaType    string                  `json:"vssMediaType"`
+	Elements        []ElementDefinitionSpec `json:"elements,omitempty"`
+	Modifiers       []string                `json:"modifiers,omitempty"`
+	NativeFunctions []string                `json:"nativeFunctions,omitempty"`
+	CapabilityIDs   []string                `json:"capabilityIds,omitempty"`
+}
+
+// DevToolsOptions configures the mock host & local DevTools / MCP server.
+type DevToolsOptions struct {
+	Enabled   bool   `json:"enabled"`
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+	EnableMCP bool   `json:"enableMcp"`
+	MCPPort   uint16 `json:"mcpPort"`
+}
+
+// DevToolsInfo reports active DevTools / MCP endpoints returned by StartDevTools.
+type DevToolsInfo struct {
+	Active       bool   `json:"active"`
+	InspectorURL string `json:"inspectorUrl"`
+	FrontendURL  string `json:"frontendUrl"`
+	MCPURL       string `json:"mcpUrl"`
+	Port         uint16 `json:"port"`
+}
+
+// ReachabilityState describes live network reachability reported to the host.
+type ReachabilityState struct {
+	IsConnected   bool   `json:"isConnected"`
+	IsExpensive   bool   `json:"isExpensive"`
+	IsConstrained bool   `json:"isConstrained"`
+	InterfaceKind string `json:"interfaceKind"`
+}
+
+// UserPreferences conveys user accessibility/appearance preferences to the host.
+type UserPreferences struct {
+	ColorScheme   ColorScheme `json:"colorScheme"`
+	ReducedMotion bool        `json:"reducedMotion"`
+	HighContrast  bool        `json:"highContrast"`
+}
+
+// MemoryPressureLevel classifies OS/runtime memory pressure notifications.
+type MemoryPressureLevel uint8
+
+const (
+	MemoryPressureNormal   MemoryPressureLevel = 0
+	MemoryPressureWarning  MemoryPressureLevel = 1
+	MemoryPressureCritical MemoryPressureLevel = 2
+)
+
+// ConsoleLevel classifies host console output events (`CRANE_EVENT_CONSOLE`).
+type ConsoleLevel uint8
+
+const (
+	ConsoleDebug   ConsoleLevel = 0
+	ConsoleLog     ConsoleLevel = 1
+	ConsoleInfo    ConsoleLevel = 2
+	ConsoleWarning ConsoleLevel = 3
+	ConsoleError   ConsoleLevel = 4
+)
+
+// String returns the canonical console level name.
+func (l ConsoleLevel) String() string {
+	switch l {
+	case ConsoleDebug:
+		return "debug"
+	case ConsoleLog:
+		return "log"
+	case ConsoleInfo:
+		return "info"
+	case ConsoleWarning:
+		return "warning"
+	case ConsoleError:
+		return "error"
+	default:
+		return "log"
+	}
+}
+
+// ConsoleEvent represents a message emitted via `CRANE_EVENT_CONSOLE`.
+type ConsoleEvent struct {
+	Level   ConsoleLevel
+	Message string
+}
+
+// Wire kind constants matching `crane_wire_kind` in `crane_mock.h`.
+const (
+	WireKindSubtreeNode     uint32 = 1
+	WireKindRenderCommit    uint32 = 2
+	WireKindInputEvent      uint32 = 3
+	WireKindNavigationEvent uint32 = 4
+	WireKindClientProfile   uint32 = 5
+	WireKindDialectManifest uint32 = 6
+)
 
 // MARK: - VML §5 Lifecycle Templates & 4-Tier Cascade
 

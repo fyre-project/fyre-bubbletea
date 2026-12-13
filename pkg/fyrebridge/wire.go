@@ -344,6 +344,7 @@ func newWireEncoder(capHint int) *wireEncoder {
 
 func (e *wireEncoder) bytes() []byte      { return e.buf }
 func (e *wireEncoder) writeU8(v uint8)    { e.buf = append(e.buf, v) }
+func (e *wireEncoder) writeU16(v uint16)  { e.buf = binary.LittleEndian.AppendUint16(e.buf, v) }
 func (e *wireEncoder) writeU32(v uint32)  { e.buf = binary.LittleEndian.AppendUint32(e.buf, v) }
 func (e *wireEncoder) writeI32(v int32)   { e.buf = binary.LittleEndian.AppendUint32(e.buf, uint32(v)) }
 func (e *wireEncoder) writeU64(v uint64)  { e.buf = binary.LittleEndian.AppendUint64(e.buf, v) }
@@ -590,6 +591,78 @@ func (e *wireEncoder) writeDialectCapabilities(c wireDialectCapabilities) {
 	e.writeStrList(c.SupportedElements)
 	e.writeStrList(c.SupportedModifiers)
 	e.writeBool(c.HasSignatureProbe)
+}
+
+func (e *wireEncoder) writeNavigationEvent(ev wireNavigationEvent) {
+	e.writeU64(uint64(ev.TabID))
+	e.writeU8(ev.Kind)
+	e.writeStr(ev.URL)
+	e.writeOptStr(ev.Title)
+	e.writeI32(ev.EntryIndex)
+	e.writeStr(ev.EntryKey)
+	e.writeU8(ev.PresentationHint)
+}
+
+func (e *wireEncoder) writeReachability(r ReachabilityState) {
+	e.writeBool(r.IsConnected)
+	e.writeBool(r.IsExpensive)
+	e.writeBool(r.IsConstrained)
+	e.writeStr(r.InterfaceKind)
+}
+
+func (e *wireEncoder) writeUserPreferences(p UserPreferences) {
+	scheme := wireColorSchemeDark
+	if p.ColorScheme == ColorSchemeLight {
+		scheme = wireColorSchemeLight
+	} else if p.ColorScheme == "" {
+		scheme = wireColorSchemeSystem
+	}
+	e.writeU8(scheme)
+	e.writeBool(p.ReducedMotion)
+	e.writeBool(p.HighContrast)
+}
+
+func (e *wireEncoder) writeElementDefinitionSpec(spec ElementDefinitionSpec) {
+	e.writeStr(spec.TagName)
+	e.writeStrList(spec.ObservedAttributes)
+	e.writeBool(spec.FormAssociated)
+	e.writeU8(uint8(spec.ControlStateSchema))
+	e.writeStr(spec.DefaultARIARole)
+	e.writeStrList(spec.TemplateSlots)
+	e.writeBool(spec.ContextSpecificModifiers)
+	e.writeStrList(spec.JSProperties)
+	e.writeStrList(spec.JSMethods)
+	e.writeStrList(spec.DispatchedEvents)
+}
+
+func (e *wireEncoder) writeDialectManifest(m DialectManifest) {
+	e.writeU32(wireMagic)
+	e.writeStr(m.Dialect)
+	e.writeStr(m.ContentType)
+	e.writeStr(m.VSSMediaType)
+	e.writeU32(uint32(len(m.Elements)))
+	for _, el := range m.Elements {
+		e.writeElementDefinitionSpec(el)
+	}
+	e.writeStrList(m.Modifiers)
+	e.writeStrList(m.NativeFunctions)
+	e.writeStrList(m.CapabilityIDs)
+}
+
+func (e *wireEncoder) writeDevToolsOptions(o DevToolsOptions) {
+	e.writeBool(o.Enabled)
+	e.writeStr(o.Host)
+	e.writeU16(o.Port)
+	e.writeBool(o.EnableMCP)
+	e.writeU16(o.MCPPort)
+}
+
+func (e *wireEncoder) writeDevToolsInfo(info DevToolsInfo) {
+	e.writeBool(info.Active)
+	e.writeStr(info.InspectorURL)
+	e.writeStr(info.FrontendURL)
+	e.writeStr(info.MCPURL)
+	e.writeU16(info.Port)
 }
 
 func (e *wireEncoder) writeVSSResolveRequest(req *wireVSSResolveRequest) {
@@ -1250,6 +1323,79 @@ func (d *wireDecoder) readTabHistory() (wireTabHistory, error) {
 	}, d.err
 }
 
+func (d *wireDecoder) readElementDefinitionSpec() ElementDefinitionSpec {
+	spec := ElementDefinitionSpec{
+		TagName:                  d.str(),
+		ObservedAttributes:       d.strList(),
+		FormAssociated:           d.bool(),
+		ControlStateSchema:       ControlStateSchema(d.u8()),
+		DefaultARIARole:          d.str(),
+		TemplateSlots:            d.strList(),
+		ContextSpecificModifiers: d.bool(),
+		JSProperties:             d.strList(),
+		JSMethods:                d.strList(),
+		DispatchedEvents:         d.strList(),
+	}
+	if spec.ControlStateSchema > ControlStateSchemaColor {
+		d.fail(errWireInvalidTag)
+	}
+	return spec
+}
+
+func (d *wireDecoder) readDialectManifest() (DialectManifest, error) {
+	d.checkMagic()
+	m := DialectManifest{
+		Dialect:      d.str(),
+		ContentType:  d.str(),
+		VSSMediaType: d.str(),
+	}
+	if n := d.listLen(); n > 0 {
+		m.Elements = make([]ElementDefinitionSpec, n)
+		for i := range m.Elements {
+			m.Elements[i] = d.readElementDefinitionSpec()
+			if d.err != nil {
+				return m, d.err
+			}
+		}
+	}
+	m.Modifiers = d.strList()
+	m.NativeFunctions = d.strList()
+	m.CapabilityIDs = d.strList()
+	return m, d.err
+}
+
+func (d *wireDecoder) readDevToolsOptions() (DevToolsOptions, error) {
+	return DevToolsOptions{
+		Enabled:   d.bool(),
+		Host:      d.str(),
+		Port:      d.u16(),
+		EnableMCP: d.bool(),
+		MCPPort:   d.u16(),
+	}, d.err
+}
+
+func (d *wireDecoder) readDevToolsInfo() (DevToolsInfo, error) {
+	return DevToolsInfo{
+		Active:       d.bool(),
+		InspectorURL: d.str(),
+		FrontendURL:  d.str(),
+		MCPURL:       d.str(),
+		Port:         d.u16(),
+	}, d.err
+}
+
+// EncodeDialectManifest encodes m into the framed FYRE_WIRE_V1 binary format.
+func EncodeDialectManifest(m DialectManifest) []byte {
+	enc := newWireEncoder(1024)
+	enc.writeDialectManifest(m)
+	return enc.bytes()
+}
+
+// DecodeDialectManifest decodes a framed FYRE_WIRE_V1 DialectManifest payload.
+func DecodeDialectManifest(data []byte) (DialectManifest, error) {
+	return newWireDecoder(data).readDialectManifest()
+}
+
 // ---- Go <-> Wire Model Conversions (Iterative, Zero Recursion) ----
 
 func controlStateToWire(cs *ControlState) wireControlState {
@@ -1506,6 +1652,8 @@ func inputEventToWire(ev InputEvent) (wireInputEvent, bool) {
 		return wireInputEvent{Tag: wireInputFocus, OptNodeID: optID}, true
 	case HoverEvent:
 		return wireInputEvent{Tag: wireInputHover, NodeID: e.NodeID, IsHovering: e.Hovering}, true
+	case IMEEvent:
+		return wireInputEvent{Tag: wireInputIME, NodeID: e.NodeID, IMEPhase: uint8(e.Phase), Text: e.Text}, true
 	case CustomEvent:
 		var detail *string
 		if e.Detail != "" {
@@ -1513,6 +1661,25 @@ func inputEventToWire(ev InputEvent) (wireInputEvent, bool) {
 			detail = &d
 		}
 		return wireInputEvent{Tag: wireInputCustomEvent, NodeID: e.NodeID, Name: e.Name, DetailJSON: detail}, true
+	case AttributeMutationEvent:
+		var detail *string
+		if e.Detail != "" {
+			d := e.Detail
+			detail = &d
+		}
+		var val *string
+		if e.Value != nil {
+			v := *e.Value
+			val = &v
+		}
+		return wireInputEvent{
+			Tag:        wireInputAttributeMutation,
+			NodeID:     e.NodeID,
+			Name:       e.Name,
+			AttrValue:  val,
+			EventName:  e.EventName,
+			DetailJSON: detail,
+		}, true
 	default:
 		return wireInputEvent{}, false
 	}
@@ -1549,12 +1716,31 @@ func inputEventFromWire(w wireInputEvent) (InputEvent, bool) {
 		return FocusChangedEvent{NodeID: nid}, true
 	case wireInputHover:
 		return HoverEvent{NodeID: w.NodeID, Hovering: w.IsHovering}, true
+	case wireInputIME:
+		return IMEEvent{NodeID: w.NodeID, Phase: IMEPhase(w.IMEPhase), Text: w.Text}, true
 	case wireInputCustomEvent:
 		detail := ""
 		if w.DetailJSON != nil {
 			detail = *w.DetailJSON
 		}
 		return CustomEvent{NodeID: w.NodeID, Name: w.Name, Detail: detail}, true
+	case wireInputAttributeMutation:
+		detail := ""
+		if w.DetailJSON != nil {
+			detail = *w.DetailJSON
+		}
+		var val *string
+		if w.AttrValue != nil {
+			v := *w.AttrValue
+			val = &v
+		}
+		return AttributeMutationEvent{
+			NodeID:    w.NodeID,
+			Name:      w.Name,
+			Value:     val,
+			EventName: w.EventName,
+			Detail:    detail,
+		}, true
 	default:
 		return nil, false
 	}

@@ -1,15 +1,150 @@
 package fyrebubbletea
 
 import (
+	"container/list"
 	"fmt"
 	"image/color"
 	"strconv"
 	"strings"
+	"sync"
 
 	"charm.land/lipgloss/v2"
 
 	"dev.fyre.bubbletea/pkg/fyrebridge"
 )
+
+// Modifier safety & cache bounds.
+const (
+	StyleCacheCapacity  = 512
+	MaxInlineStyleBytes = 32 * 1024
+	MaxModifiersPerNode = 128
+)
+
+// StyleApplyOptions controls terminal-aware style application (focus overrides,
+// monochrome fallback, ASCII border fallback, element tag context, and custom
+// modifier registry).
+type StyleApplyOptions struct {
+	NodeID     fyrebridge.NodeID
+	TagName    string
+	Focused    bool
+	ColorDepth fyrebridge.ColorDepth
+	Unicode    bool
+	Registry   *ModifierRegistry
+}
+
+type styleCacheKey struct {
+	generation uint64
+	focused    bool
+	colorDepth fyrebridge.ColorDepth
+	unicode    bool
+	tagName    string
+	rawKey     string
+}
+
+type styleCacheEntry struct {
+	key   styleCacheKey
+	style lipgloss.Style
+	hints LayoutHints
+}
+
+type styleLRUCache struct {
+	mu          sync.Mutex
+	capacity    int
+	generation  uint64
+	items       map[styleCacheKey]*list.Element
+	order       *list.List
+	hits, misses uint64
+}
+
+var globalStyleCache = newStyleLRUCache(StyleCacheCapacity)
+
+func newStyleLRUCache(capacity int) *styleLRUCache {
+	return &styleLRUCache{
+		capacity: capacity,
+		items:    make(map[styleCacheKey]*list.Element, capacity),
+		order:    list.New(),
+	}
+}
+
+func (c *styleLRUCache) get(key styleCacheKey) (lipgloss.Style, LayoutHints, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key.generation != c.generation {
+		c.clearLocked(key.generation)
+		c.misses++
+		return lipgloss.Style{}, LayoutHints{}, false
+	}
+	if el, ok := c.items[key]; ok {
+		c.order.MoveToFront(el)
+		c.hits++
+		ent := el.Value.(*styleCacheEntry)
+		return ent.style, cloneLayoutHints(ent.hints), true
+	}
+	c.misses++
+	return lipgloss.Style{}, LayoutHints{}, false
+}
+
+func (c *styleLRUCache) put(key styleCacheKey, style lipgloss.Style, hints LayoutHints) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key.generation != c.generation {
+		c.clearLocked(key.generation)
+	}
+	if el, ok := c.items[key]; ok {
+		c.order.MoveToFront(el)
+		ent := el.Value.(*styleCacheEntry)
+		ent.style = style
+		ent.hints = cloneLayoutHints(hints)
+		return
+	}
+	if c.order.Len() >= c.capacity {
+		if back := c.order.Back(); back != nil {
+			old := back.Value.(*styleCacheEntry)
+			delete(c.items, old.key)
+			c.order.Remove(back)
+		}
+	}
+	ent := &styleCacheEntry{key: key, style: style, hints: cloneLayoutHints(hints)}
+	c.items[key] = c.order.PushFront(ent)
+}
+
+func (c *styleLRUCache) clearLocked(newGen uint64) {
+	c.generation = newGen
+	c.items = make(map[styleCacheKey]*list.Element, c.capacity)
+	c.order.Init()
+}
+
+func (c *styleLRUCache) clear() {
+	c.mu.Lock()
+	c.clearLocked(c.generation)
+	c.mu.Unlock()
+}
+
+func (c *styleLRUCache) stats() (entries int, hits, misses uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.order.Len(), c.hits, c.misses
+}
+
+// ClearStyleCache flushes the global 512-entry LRU modifier cache (also invoked
+// automatically on ModifierRegistry mutations and memory pressure).
+func ClearStyleCache() {
+	globalStyleCache.clear()
+}
+
+// StyleCacheStats returns current LRU entry count, cache hits, and cache misses.
+func StyleCacheStats() (entries int, hits, misses uint64) {
+	return globalStyleCache.stats()
+}
+
+func cloneLayoutHints(h LayoutHints) LayoutHints {
+	if len(h.Diagnostics) > 0 {
+		cp := make([]fyrebridge.Diagnostic, len(h.Diagnostics))
+		copy(cp, h.Diagnostics)
+		h.Diagnostics = cp
+	}
+	return h
+}
 
 // LayoutHints carries parsed layout, focus-override, and diagnostic metadata
 // extracted while applying Lip Gloss modifier statements.
@@ -29,15 +164,6 @@ type LayoutHints struct {
 	HasGap          bool
 	WasReset        bool
 	Diagnostics     []fyrebridge.Diagnostic
-}
-
-// StyleApplyOptions controls terminal-aware style application (focus overrides,
-// monochrome fallback, and ASCII border fallback).
-type StyleApplyOptions struct {
-	NodeID     fyrebridge.NodeID
-	Focused    bool
-	ColorDepth fyrebridge.ColorDepth
-	Unicode    bool
 }
 
 // DefaultStyleApplyOptions returns truecolor + Unicode options with no focus.
@@ -136,16 +262,39 @@ func ApplyModifiers(base lipgloss.Style, stmts []string) (lipgloss.Style, Layout
 }
 
 // ApplyModifiersWithOptions parses and applies Lip Gloss modifier statements
-// with terminal capability and focus awareness.
+// with terminal capability, focus, context-specific validation, 32 KB / 128-op
+// resource caps, custom ModifierRegistry lookup, and 512-entry LRU caching.
 func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleApplyOptions) (lipgloss.Style, LayoutHints) {
+	// Fast path: 512-entry generation-invalidated LRU cache when applying onto a
+	// fresh lipgloss.NewStyle() base.
+	useCache := base.String() == "" && isEmptyLipglossStyle(base) && len(stmts) > 0
+	var cacheKey styleCacheKey
+	if useCache {
+		var regGen uint64
+		if opts.Registry != nil {
+			regGen = opts.Registry.Generation()
+		}
+		joined := strings.Join(stmts, "\x1f")
+		if len(joined) <= MaxInlineStyleBytes {
+			cacheKey = styleCacheKey{
+				generation: regGen,
+				focused:    opts.Focused,
+				colorDepth: opts.ColorDepth,
+				unicode:    opts.Unicode,
+				tagName:    opts.TagName,
+				rawKey:     joined,
+			}
+			if cachedStyle, cachedHints, ok := globalStyleCache.get(cacheKey); ok {
+				for i := range cachedHints.Diagnostics {
+					cachedHints.Diagnostics[i].NodeID = opts.NodeID
+				}
+				return cachedStyle, cachedHints
+			}
+		}
+	}
+
 	style := base
 	var hints LayoutHints
-
-	// Flatten any statement that itself contains chained or semicolon-separated calls.
-	expanded := make([]string, 0, len(stmts))
-	for _, raw := range stmts {
-		expanded = append(expanded, ParseStyleStatements(raw)...)
-	}
 
 	mono := opts.ColorDepth == fyrebridge.ColorDepthMono
 	addDiag := func(code, msg string) {
@@ -155,6 +304,38 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 			Message:  msg,
 			NodeID:   opts.NodeID,
 		})
+	}
+
+	// Enforce 32 KB inline style cap (`FYRE-MOD-004`).
+	totalBytes := 0
+	cappedRaw := make([]string, 0, len(stmts))
+	sizeExceeded := false
+	for _, raw := range stmts {
+		if totalBytes+len(raw) > MaxInlineStyleBytes {
+			sizeExceeded = true
+			rem := MaxInlineStyleBytes - totalBytes
+			if rem > 0 {
+				cappedRaw = append(cappedRaw, raw[:rem])
+			}
+			break
+		}
+		totalBytes += len(raw)
+		cappedRaw = append(cappedRaw, raw)
+	}
+	if sizeExceeded {
+		addDiag(fyrebridge.DiagModLimitExceeded, fmt.Sprintf("inline style payload exceeded %d-byte cap; truncated", MaxInlineStyleBytes))
+	}
+
+	// Flatten any statement that itself contains chained or semicolon-separated calls.
+	expanded := make([]string, 0, len(cappedRaw))
+	for _, raw := range cappedRaw {
+		expanded = append(expanded, ParseStyleStatements(raw)...)
+	}
+
+	// Enforce 128-modifier cap per node (`FYRE-MOD-004`).
+	if len(expanded) > MaxModifiersPerNode {
+		addDiag(fyrebridge.DiagModLimitExceeded, fmt.Sprintf("node modifier count (%d) exceeded %d-modifier cap; remaining modifiers ignored", len(expanded), MaxModifiersPerNode))
+		expanded = expanded[:MaxModifiersPerNode]
 	}
 
 	for _, stmt := range expanded {
@@ -171,19 +352,37 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		name, args, ok := parseModifierCall(trimmed)
 		if !ok {
-			addDiag("STYLE_SYNTAX", fmt.Sprintf("malformed style modifier statement %q", trimmed))
+			addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("malformed style modifier statement %q", trimmed))
 			continue
 		}
 
-		switch strings.ToLower(name) {
+		lowerName := strings.ToLower(name)
+		// Check custom ModifierRegistry first so custom overrides/extensions work.
+		if opts.Registry != nil {
+			if custom, found := opts.Registry.lookup(lowerName); found {
+				if len(custom.allowedTags) > 0 && opts.TagName != "" && !custom.allowedTags[opts.TagName] {
+					addDiag(fyrebridge.DiagModContextMismatch, fmt.Sprintf("modifier %q is not applicable to <%s>", custom.name, opts.TagName))
+					continue
+				}
+				nextStyle, err := custom.handler(style, args, &hints, opts)
+				if err != nil {
+					addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("custom modifier %q failed: %v", custom.name, err))
+					continue
+				}
+				style = nextStyle
+				continue
+			}
+		}
+
+		switch lowerName {
 		case "foreground", "fg", "color":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			if !mono {
@@ -192,12 +391,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		case "background", "bg":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			if !mono {
@@ -207,7 +406,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "bold":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Bold(v)
@@ -215,7 +414,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "italic":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Italic(v)
@@ -223,7 +422,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "underline":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Underline(v)
@@ -231,7 +430,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "faint", "dim":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Faint(v)
@@ -239,7 +438,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "reverse":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Reverse(v)
@@ -247,7 +446,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "strikethrough":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Strikethrough(v)
@@ -255,20 +454,20 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "blink":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.Blink(v)
 
 		case "border", "borderstyle":
 			if len(args) < 1 || len(args) > 5 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1..5 arguments, got %d", name, len(args)))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1..5 arguments, got %d", name, len(args)))
 				continue
 			}
 			kind := strings.ToLower(unquoteArg(args[0]))
 			border, hasBorder, ok := resolveBorderKind(kind, opts.Unicode)
 			if !ok {
-				addDiag("STYLE_INVALID_BORDER", fmt.Sprintf("unknown border style %q", kind))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("unknown border style %q", kind))
 				continue
 			}
 			hints.BorderKind = kind
@@ -289,7 +488,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 					sides = append(sides, b)
 				}
 				if !valid {
-					addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid border side flags in %s", trimmed))
+					addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid border side flags in %s", trimmed))
 					continue
 				}
 				style = style.Border(border, sides...)
@@ -297,12 +496,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		case "borderforeground":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			if !mono {
@@ -311,12 +510,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		case "borderbackground":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument, got %d", name, len(args)))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			if !mono {
@@ -326,7 +525,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "bordertop":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.BorderTop(v)
@@ -334,7 +533,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "borderright":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.BorderRight(v)
@@ -342,7 +541,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "borderbottom":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.BorderBottom(v)
@@ -350,7 +549,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "borderleft":
 			v, ok := parseOptionalBoolArg(args, true)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid bool argument in %s", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid bool argument in %s", trimmed))
 				continue
 			}
 			style = style.BorderLeft(v)
@@ -358,7 +557,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "padding":
 			nums, ok := parseIntArgs(args, 1, 4)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("Padding expects 1..4 non-negative integers, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("Padding expects 1..4 non-negative integers, got %q", trimmed))
 				continue
 			}
 			style = style.Padding(nums...)
@@ -366,7 +565,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "paddingtop":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("PaddingTop expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("PaddingTop expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.PaddingTop(nums[0])
@@ -374,7 +573,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "paddingright":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("PaddingRight expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("PaddingRight expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.PaddingRight(nums[0])
@@ -382,7 +581,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "paddingbottom":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("PaddingBottom expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("PaddingBottom expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.PaddingBottom(nums[0])
@@ -390,7 +589,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "paddingleft":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("PaddingLeft expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("PaddingLeft expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.PaddingLeft(nums[0])
@@ -398,7 +597,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "margin":
 			nums, ok := parseIntArgs(args, 1, 4)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("Margin expects 1..4 non-negative integers, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("Margin expects 1..4 non-negative integers, got %q", trimmed))
 				continue
 			}
 			style = style.Margin(nums...)
@@ -406,7 +605,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "margintop":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("MarginTop expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("MarginTop expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.MarginTop(nums[0])
@@ -414,7 +613,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "marginright":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("MarginRight expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("MarginRight expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.MarginRight(nums[0])
@@ -422,7 +621,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "marginbottom":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("MarginBottom expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("MarginBottom expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.MarginBottom(nums[0])
@@ -430,7 +629,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "marginleft":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("MarginLeft expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("MarginLeft expects 1 integer, got %q", trimmed))
 				continue
 			}
 			style = style.MarginLeft(nums[0])
@@ -438,7 +637,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "width":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("Width expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("Width expects 1 integer, got %q", trimmed))
 				continue
 			}
 			hints.Width = nums[0]
@@ -449,7 +648,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "maxwidth":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("MaxWidth expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("MaxWidth expects 1 integer, got %q", trimmed))
 				continue
 			}
 			hints.MaxWidth = nums[0]
@@ -460,7 +659,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "height":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("Height expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("Height expects 1 integer, got %q", trimmed))
 				continue
 			}
 			hints.Height = nums[0]
@@ -471,7 +670,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		case "maxheight":
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("MaxHeight expects 1 integer, got %q", trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("MaxHeight expects 1 integer, got %q", trimmed))
 				continue
 			}
 			hints.MaxHeight = nums[0]
@@ -481,7 +680,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		case "align", "alignhorizontal":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 alignment argument", name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 alignment argument", name))
 				continue
 			}
 			val := strings.ToLower(unquoteArg(args[0]))
@@ -496,12 +695,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 				hints.Align = "right"
 				style = style.AlignHorizontal(lipgloss.Right)
 			default:
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid horizontal alignment %q", val))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid horizontal alignment %q", val))
 			}
 
 		case "alignvertical":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 alignment argument", name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 alignment argument", name))
 				continue
 			}
 			val := strings.ToLower(unquoteArg(args[0]))
@@ -516,17 +715,17 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 				hints.AlignVertical = "bottom"
 				style = style.AlignVertical(lipgloss.Bottom)
 			default:
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("invalid vertical alignment %q", val))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid vertical alignment %q", val))
 			}
 
 		case "focusborder":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument", name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument", name))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			hints.FocusBorder = unquoteArg(args[0])
@@ -536,12 +735,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		case "focusforeground":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument", name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument", name))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			hints.FocusForeground = unquoteArg(args[0])
@@ -551,12 +750,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 
 		case "focusbackground":
 			if len(args) != 1 {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 color argument", name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 color argument", name))
 				continue
 			}
 			c, ok := parseColorValue(args[0])
 			if !ok {
-				addDiag("STYLE_INVALID_COLOR", fmt.Sprintf("invalid color %q in %s", args[0], name))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("invalid color %q in %s", args[0], name))
 				continue
 			}
 			hints.FocusBackground = unquoteArg(args[0])
@@ -565,20 +764,54 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 			}
 
 		case "gap", "spacing":
+			if opts.TagName != "" && !isLayoutContainerTag(opts.TagName) {
+				addDiag(fyrebridge.DiagModContextMismatch, fmt.Sprintf("%s() is only applicable to layout containers, not <%s>", name, opts.TagName))
+				continue
+			}
 			nums, ok := parseIntArgs(args, 1, 1)
 			if !ok {
-				addDiag("STYLE_INVALID_ARGS", fmt.Sprintf("%s expects 1 integer, got %q", name, trimmed))
+				addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("%s expects 1 integer, got %q", name, trimmed))
 				continue
 			}
 			hints.Gap = nums[0]
 			hints.HasGap = true
 
 		default:
-			addDiag("STYLE_UNKNOWN_MODIFIER", fmt.Sprintf("unknown Lip Gloss modifier %q", name))
+			addDiag(fyrebridge.DiagModUnknown, fmt.Sprintf("unknown Lip Gloss modifier %q", name))
 		}
 	}
 
+	if useCache && cacheKey.rawKey != "" {
+		globalStyleCache.put(cacheKey, style, hints)
+	}
 	return style, hints
+}
+
+func isNoColor(c color.Color) bool {
+	if c == nil {
+		return true
+	}
+	_, ok := c.(lipgloss.NoColor)
+	return ok
+}
+
+func isEmptyLipglossStyle(s lipgloss.Style) bool {
+	return !s.GetBold() && !s.GetItalic() && !s.GetUnderline() &&
+		!s.GetFaint() && !s.GetReverse() && !s.GetStrikethrough() && !s.GetBlink() &&
+		s.GetWidth() == 0 && s.GetHeight() == 0 &&
+		s.GetHorizontalPadding() == 0 && s.GetVerticalPadding() == 0 &&
+		s.GetHorizontalMargins() == 0 && s.GetVerticalMargins() == 0 &&
+		s.GetHorizontalBorderSize() == 0 && s.GetVerticalBorderSize() == 0 &&
+		isNoColor(s.GetForeground()) && isNoColor(s.GetBackground())
+}
+
+func isLayoutContainerTag(tag string) bool {
+	switch tag {
+	case "VStack", "Column", "HStack", "Row", "Box", "Card", "Panel", "Block", "Section", "Grid", "ZStack", "Overlay", "Center", "ScrollView", "Viewport", "body":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseModifierCall(stmt string) (name string, args []string, ok bool) {
@@ -819,13 +1052,17 @@ func resolveBorderKind(kind string, unicode bool) (lipgloss.Border, bool, bool) 
 func SupportedElements() []string {
 	return []string{
 		"vml", "head", "body",
-		"VStack", "Column", "HStack", "Row", "Box", "Card", "Panel", "Block", "Section",
+		"VStack", "Column", "HStack", "Row", "ZStack", "Overlay", "Center", "Clear",
+		"Box", "Card", "Panel", "Block", "Section",
 		"Grid", "Spacer", "Divider", "Rule", "ScrollView", "Viewport", "Modal", "Popup",
-		"Text", "Paragraph", "Span", "Markdown", "Badge", "Tag", "Code",
-		"Button", "TextInput", "Checkbox", "Toggle", "RadioGroup", "RadioItem",
-		"Slider", "Stepper", "Tabs", "Tab", "Link",
+		"Text", "Paragraph", "Heading", "Label", "Span", "Markdown", "Badge", "Tag", "Code",
+		"Image", "AsyncImage",
+		"Button", "TextInput", "Input", "TextArea", "SearchBar", "SearchInput",
+		"Checkbox", "Toggle", "Switch", "RadioGroup", "RadioItem", "Radio",
+		"Slider", "Stepper", "NumberInput", "Select", "Option", "Tabs", "Tab", "Link",
 		"List", "ListItem", "Table", "Cell", "Header",
-		"Progress", "Gauge", "Sparkline", "BarChart", "Bar",
+		"Progress", "Gauge", "LineGauge", "Sparkline", "BarChart", "Bar",
+		"Canvas", "CanvasLine", "CanvasRect", "CanvasCircle", "CanvasWave", "CanvasOrbit",
 		"Spinner", "PhaseAnimator", "AnimatedCounter",
 	}
 }

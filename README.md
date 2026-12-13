@@ -26,12 +26,13 @@ Fyre Bubble Tea translates live server-driven VML trees, atomic `RenderOp` diffs
 
 | Package | Description |
 | --- | --- |
-| **`pkg/fyrebridge`** | Go cgo bridge (`FYRE_WIRE_V1`) delegating VML 2.0 strict case-preserving XML parsing/serialization (with DTD/XXE rejection), VSS 1.0 Core cascade resolution (`@import`, `@layer`, `@media`, `@supports`, `&` nesting, `--*` tokens, `var()`, `attr()`, `reset;`, inline `style` folding), RFC 9110 `ClientProfile` negotiation, and `LocalVMLMockHost` to the shared Zig `crane-mock` static library (`libcrane_mock.a`), plus the VML §5 4-tier `LifecycleTemplateStore`. |
-| **`pkg/fyrebubbletea`** | Thread-safe O(1) DOM `Store`, `Engine` + `TabSession` runtime (history push/back/`popToRoot`, dialogs, lifecycle overlay), authentic Lip Gloss modifier parser/applier (`ParseStyleStatements`, `ApplyModifiers`), and Bubble Tea v2 / Lip Gloss v2 / Bubbles v2 compositor. |
-| **`pkg/showcase`** | Interactive **14-screen showcase** (`AppModel`, `ShowcaseController`, `Fixtures`, `VSSFixtures`) with adaptive wide/narrow shells and a live 3-tab Source Inspector (`VML`, `bubbletea.vss`, `tokens.vss`). |
+| **`pkg/fyrebridge`** | Go cgo bridge (`FYRE_WIRE_V1`, `crane-mock` v0.2.0) delegating VML 2.0 strict case-preserving XML parsing/serialization (with DTD/XXE rejection), VSS 1.0 Core cascade resolution, RFC 9110 `ClientProfile` negotiation (including `COLORFGBG` & `high-contrast`), `DialectManifest` wire encoding, capability & native-function hooks via `cgo.Handle`, `GeometrySnapshot` (all 14 `crane_geometry_*` C ABI functions), unified `FYRE-*` diagnostic taxonomy (`DiagnosticSink` 1024-key dedupe ring), and the VML §5 4-tier `LifecycleTemplateStore`. |
+| **`pkg/fyrebubbletea`** | Thread-safe O(1) DOM `Store` (with `ScrollToOp`, `ScrollIntoViewOp`, optimistic `$binding`, `ShrinkIfNeeded`), `Engine` + `TabSession` runtime (history traversal, 16-entry LRU frozen back-stack snapshots, distinct `Sheet`/`FullScreenCover`, 64 KB `RestorableSessionState`, `DeepLinkRouter`, `ReachabilityMonitor`, `DevToolsServer` HTTP/JSON-RPC/MCP, `NodeHighlightOverlay`), 4 built-in TUI capabilities (`OSC52Clipboard`, `BellHaptics`, `OSCNotifications`, `TUIFilePicker`), public `ElementRegistry` (panic fault boundary `FYRE-VIEW-001` & `FYRE-TAG-002` casing suggestions) & `ModifierRegistry` (512-entry LRU cache, 32 KB / 128-modifier caps, `SafeAttributes`), Braille/HalfBlock `<Canvas>`, `<AsyncImage>`/`<Image>`, WAI-ARIA, and Bubble Tea v2 compositor. |
+| **`pkg/showcase`** | Interactive **16-screen showcase** (`AppModel`, `ShowcaseController`, `Fixtures`, `VSSFixtures`) with adaptive wide/narrow shells, live hover & paste IME support, and a syntax-highlighted 3-tab Source Inspector (`VML`, `bubbletea.vss`, `tokens.vss`) with OSC-52 `[Copy]`. |
 | **`cmd/fyre-bubbletea`** | CLI binary supporting interactive full-screen TUI mode and deterministic headless `--dump` rendering. |
+| **`examples/fyre-starter`** | Minimal starter application demonstrating `LocalVMLMockHost`, `Engine`, custom element registration, VSS styling, and atomic diff updates. |
 
-## 14-Screen Showcase Catalog
+## 16-Screen Showcase Catalog
 
 | # | Route | Screen | Highlights |
 | --- | --- | --- | --- |
@@ -39,16 +40,18 @@ Fyre Bubble Tea translates live server-driven VML trees, atomic `RenderOp` diffs
 | 02 | `/terminal-native` | Terminal Native | RFC 9110 `Accept: text/bubbletea+vml` negotiation across `desktop`, `narrow`, `ssh`, `mono`, and `light` presets |
 | 03 | `/vss` | View Style Sheets (VSS) | `/styles/bubbletea.vss` + `@import /styles/tokens.vss` + inline `<style>`, `@layer`, `@media`, `@supports`, `&` nesting, `var()`, `attr()`, `reset;` |
 | 04 | `/typography` | Typography & Formatters | Nested `<Span>` styles, `<Markdown>`, `<Badge>`, `<Code>`, currency/percent/number formatters |
-| 05 | `/controls` | Controls & Dialogs | 6 `Button` variants, `Checkbox`, `RadioGroup`, live event echo, and native `Alert`/`Confirm`/`Prompt` dialogs |
+| 05 | `/controls` | Controls & Dialogs | 6 `Button` variants, `Checkbox`, `Toggle`, `RadioGroup`, live event echo, and native `Alert`/`Confirm`/`Prompt` dialogs |
 | 06 | `/forms` | Two-Way Forms | Editable `TextInput`, password input, toggles, `Stepper`/`Slider`, live summary echo & Reset |
 | 07 | `/layout` | Layouts & Borders | `VStack`, `HStack`, adaptive `Grid`, and Lip Gloss borders (`rounded`, `double`, `thick`, `normal`, `ascii`) |
 | 08 | `/collections` | Lists, Tables & Tabs | Selectable `List`, styled `lipgloss/v2/table` `Table`, and live `Tabs` filtering |
-| 09 | `/charts` | Data Visualization | `Progress` bars, Unicode `Sparkline`, and labeled `BarChart` with live step/randomize controls |
-| 10 | `/animations` | Live Motion | Animated `Spinner`, `PhaseAnimator`, `AnimatedCounter`, and animated progress race |
-| 11 | `/navigation` | Navigation & Modals | History stack (`Detail #1` → `Detail #2` → `Go Back` → `Pop to Root`), centered `Modal`, and dialogs |
-| 12 | `/lifecycle` | Lifecycle & PWA | VML `<head>` lifecycle templates, PWA offline cache hit/miss, HTTP 503 error recovery & local `action="retry"` |
-| 13 | `/resiliency` | Resiliency Lab | Fault-isolated unknown tags, casing typos, and malformed modifiers with live diagnostics |
-| 14 | `/benchmark` | 200-Op Burst Benchmark | 200 atomic `SetTextOp` mutations across 20 live rows with nearest-rank `p50`/`p95` latency |
+| 09 | `/charts` | Data Visualization & Canvas | `Progress` bars, Unicode `Sparkline`, `BarChart`, plus Braille (`2×4`/cell) & HalfBlock (`1×2`/cell) `<Canvas>` geometry |
+| 10 | `/media` | Media & System Icons | `<AsyncImage>` LRU-cached half-block truecolor / ASCII rasterization, `<Image systemName="..."/>` icon catalog & `<Label>` |
+| 11 | `/indicators` | Indicators & Status | `<LineGauge>`, `<Progress>`, `<Spinner>`, `<Badge>` variants, `<Switch>`, and WAI-ARIA `aria-live` status announcements |
+| 12 | `/animations` | Live Motion | Animated `Spinner`, `PhaseAnimator`, `AnimatedCounter`, and Reduced Motion toggle |
+| 13 | `/navigation` | Navigation & Modals | History stack (`Detail #1` → `Detail #2` → `Go Back` → `Pop to Root`), centered `Modal`, and dialogs |
+| 14 | `/lifecycle` | Lifecycle & PWA | VML `<head>` lifecycle templates, PWA offline cache hit/miss, HTTP 503 error recovery & local `action="retry"` |
+| 15 | `/resiliency` | Resiliency Lab | Fault-isolated unknown tags (`FYRE-TAG-001`), casing typos (`FYRE-TAG-002`), and malformed modifiers (`FYRE-MOD-001`) |
+| 16 | `/benchmark` | 200-Op Burst Benchmark | 200 atomic `SetTextOp` mutations across 20 live rows with nearest-rank `p50`/`p95` latency |
 
 ## Quick Start
 
@@ -59,19 +62,23 @@ Fyre Bubble Tea translates live server-driven VML trees, atomic `RenderOp` diffs
 ### Run, Test, and Dump
 
 ```bash
-# Run go vet and full race-detector test suite
-./scripts/run-showcase.sh test
+# Run go vet, race-detector tests, cgocheck2, and benchmark budgets
+./scripts/benchmark.sh
 
 # Build bin/fyre-bubbletea
 ./scripts/run-showcase.sh build
 
-# Launch the interactive 14-screen showcase
+# Launch the interactive 16-screen showcase
 ./scripts/run-showcase.sh run --route /vss
+
+# Run the minimal starter example
+go run ./examples/fyre-starter --dump
 
 # Deterministic headless snapshot renders (wide, narrow, ANSI color)
 ./scripts/run-showcase.sh dump --route /vss --cols 120 --rows 36
+./scripts/run-showcase.sh dump --route /charts --cols 120 --rows 36
+./scripts/run-showcase.sh dump --route /media --cols 120 --rows 36
 ./scripts/run-showcase.sh dump --route /terminal-native --target narrow --cols 64 --rows 22
-./scripts/run-showcase.sh dump --route /charts --ansi
 ```
 
 ### Rendering `text/bubbletea+vml` & `text/bubbletea+vss` in Go
@@ -110,11 +117,12 @@ output := fyrebubbletea.RenderSession(session, 100, 30, 0)
 
 ## Keybindings & Mouse Controls
 
-### Mouse (Bubble Tea v2 `MouseModeCellMotion`)
+### Mouse (Bubble Tea v2 `MouseModeAllMotion`)
+- **Live Hover** — Moving the pointer over interactive controls dispatches `HoverEvent` enter/leave transitions to VSS `:hover` rules
 - **Left Click (Sidebar)** — Focus sidebar and jump directly to any catalog route
 - **Left Click (Narrow Top Bar `◀` / `▶`)** — Step to previous / next showcase route
-- **Left Click (Canvas)** — Focus canvas and click any `Button`, `TextInput` (click to focus & type), `Checkbox`, `Toggle`, `RadioItem`, `Slider`/`Stepper` (left half decrements / right half increments), `Tab`, `Link`, `ListItem`, `Table` row, Modal/Lifecycle action, or Dialog `OK`/`Cancel` button
-- **Left Click (Header `[i]` / Source Inspector)** — Open Source Inspector, switch tabs (`1: VML`, `2: bubbletea.vss`, `3: tokens.vss`), or click outside / close hint to dismiss
+- **Left Click (Canvas)** — Focus canvas and click any interactive control (`Button`, `TextInput`, `TextArea`, `SearchBar`, `Checkbox`, `Toggle`, `Switch`, `RadioItem`, `Slider`, `Stepper`, `NumberInput`, `Select`, `Tab`, `Link`, `ListItem`, `Table` row, Modal/Lifecycle action, or Dialog `OK`/`Cancel`)
+- **Left Click (Header `[i]` / Source Inspector)** — Open Source Inspector, switch syntax-highlighted tabs (`1: VML`, `2: bubbletea.vss`, `3: tokens.vss`), click `[Copy]` (or press `c`) to copy via OSC-52 clipboard, or click outside / close hint to dismiss
 - **Scroll Wheel** — Scroll the canvas viewport (or Source Inspector lines), or step routes when hovering the sidebar
 
 ### Keyboard

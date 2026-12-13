@@ -1,10 +1,15 @@
 package fyrebubbletea
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+
+	"charm.land/lipgloss/v2"
 
 	"dev.fyre.bubbletea/pkg/fyrebridge"
 )
@@ -17,41 +22,71 @@ type lifecycleStoreProvider interface {
 	LifecycleTemplates() *fyrebridge.LifecycleTemplateStore
 }
 
+type sameDocReplaceProvider interface {
+	SameDocumentReplace(fyrebridge.TabID, string, string) error
+}
+
 // TabSession holds the live reactive state for a single Fyre Bubble Tea tab.
 type TabSession struct {
-	ID    fyrebridge.TabID
-	Store *Store
+	ID              fyrebridge.TabID
+	Store           *Store
+	Geometry        *fyrebridge.GeometrySnapshot
+	FrozenSnapshots *FrozenSnapshotCache
+	Transitions     *NumericTransitionTracker
 
-	mu                 sync.RWMutex
-	currentURL         string
-	title              string
-	connectionState    fyrebridge.ConnectionState
-	canGoBack          bool
-	canGoForward       bool
-	historyDepth       int
-	activeDialog       *fyrebridge.DialogRequest
-	dialogPromptValue  string
-	scrollOffset       int
-	focusableIDs       []fyrebridge.NodeID
-	focusedNodeID      fyrebridge.NodeID
-	selectedRows       map[fyrebridge.NodeID]int
-	overlayActions     map[fyrebridge.NodeID]string
-	activeOverlayTier  fyrebridge.LifecycleTemplateTier
-	lastNavError       string
-	lastNavStatusCode  int
-	lastNavFailedURL   string
-	lastNavIsOffline   bool
+	mu                sync.RWMutex
+	currentURL        string
+	title             string
+	connectionState   fyrebridge.ConnectionState
+	presentationHint  fyrebridge.PresentationHint
+	canGoBack         bool
+	canGoForward      bool
+	historyDepth      int
+	historyURLs       []string
+	activeDialog      *fyrebridge.DialogRequest
+	dialogPromptValue string
+	scrollOffset      int
+	focusableIDs      []fyrebridge.NodeID
+	focusedNodeID     fyrebridge.NodeID
+	hoveredNodeID     fyrebridge.NodeID
+	highlightedNodeID fyrebridge.NodeID
+	selectedRows      map[fyrebridge.NodeID]int
+	overlayActions    map[fyrebridge.NodeID]string
+	activeOverlayTier fyrebridge.LifecycleTemplateTier
+	liveAnnouncements []LiveAnnouncement
+	showingFrozen     bool
+	frozenRoot        *fyrebridge.SubtreeNode
+	lastCommitSeq     uint64
+	lastNavError      string
+	lastNavStatusCode int
+	lastNavFailedURL  string
+	lastNavIsOffline  bool
 }
 
 func newTabSession(id fyrebridge.TabID) *TabSession {
 	return &TabSession{
-		ID:           id,
-		Store:        NewStore(),
-		selectedRows: make(map[fyrebridge.NodeID]int),
-		overlayActions: make(map[fyrebridge.NodeID]string),
+		ID:              id,
+		Store:           NewStore(),
+		Geometry:        fyrebridge.NewGeometrySnapshot(),
+		FrozenSnapshots: NewFrozenSnapshotCache(FrozenSnapshotCapacity),
+		Transitions:     NewNumericTransitionTracker(),
+		selectedRows:    make(map[fyrebridge.NodeID]int),
+		overlayActions:  make(map[fyrebridge.NodeID]string),
 		connectionState: fyrebridge.ConnectionState{
-			Kind: fyrebridge.ConnectionDisconnected,
+			Kind: fyrebridge.ConnectionLaunch,
 		},
+	}
+}
+
+func (s *TabSession) close() {
+	if s == nil {
+		return
+	}
+	if s.Geometry != nil {
+		s.Geometry.Close()
+	}
+	if s.FrozenSnapshots != nil {
+		s.FrozenSnapshots.Clear()
 	}
 }
 
@@ -183,6 +218,123 @@ func (s *TabSession) ActiveOverlayTier() fyrebridge.LifecycleTemplateTier {
 	return s.activeOverlayTier
 }
 
+// PresentationHint returns the active navigation presentation hint (Push, Replace, Sheet, FullScreenCover, PopToRoot).
+func (s *TabSession) PresentationHint() fyrebridge.PresentationHint {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.presentationHint
+}
+
+// HoveredNodeID returns the currently hovered NodeID in this tab (0 if none).
+func (s *TabSession) HoveredNodeID() fyrebridge.NodeID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hoveredNodeID
+}
+
+// SetHoveredNodeID updates the locally tracked hovered NodeID.
+func (s *TabSession) SetHoveredNodeID(nodeID fyrebridge.NodeID) {
+	s.mu.Lock()
+	s.hoveredNodeID = nodeID
+	s.mu.Unlock()
+}
+
+// HighlightedNodeID returns the NodeID targeted by NodeHighlightOverlay (0 if none).
+func (s *TabSession) HighlightedNodeID() fyrebridge.NodeID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.highlightedNodeID
+}
+
+// SetHighlightedNodeID sets (or clears when 0) the NodeID highlighted by NodeHighlightOverlay.
+func (s *TabSession) SetHighlightedNodeID(nodeID fyrebridge.NodeID) {
+	s.mu.Lock()
+	s.highlightedNodeID = nodeID
+	s.mu.Unlock()
+}
+
+// IsShowingFrozenSnapshot reports whether this tab is currently displaying a
+// frozen LRU back-stack snapshot (during which interactive events are suppressed).
+func (s *TabSession) IsShowingFrozenSnapshot() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.showingFrozen
+}
+
+// FrozenRoot returns a deep copy of the active frozen snapshot tree, or nil.
+func (s *TabSession) FrozenRoot() *fyrebridge.SubtreeNode {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.showingFrozen || s.frozenRoot == nil {
+		return nil
+	}
+	return s.frozenRoot.Clone()
+}
+
+// LiveAnnouncements returns the WAI-ARIA `aria-live` announcements from the latest render.
+func (s *TabSession) LiveAnnouncements() []LiveAnnouncement {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.liveAnnouncements) == 0 {
+		return nil
+	}
+	out := make([]LiveAnnouncement, len(s.liveAnnouncements))
+	copy(out, s.liveAnnouncements)
+	return out
+}
+
+// LastAnnouncement returns the highest-priority (assertive over polite) live
+// announcement text from the latest render, or "" if none.
+func (s *TabSession) LastAnnouncement() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	polite := ""
+	for _, a := range s.liveAnnouncements {
+		if a.Politeness == "assertive" && a.Text != "" {
+			return a.Text
+		}
+		if a.Text != "" {
+			polite = a.Text
+		}
+	}
+	return polite
+}
+
+func (s *TabSession) setLiveAnnouncements(list []LiveAnnouncement) {
+	s.mu.Lock()
+	if len(list) == 0 {
+		s.liveAnnouncements = nil
+	} else {
+		s.liveAnnouncements = make([]LiveAnnouncement, len(list))
+		copy(s.liveAnnouncements, list)
+	}
+	s.mu.Unlock()
+}
+
+func (s *TabSession) captureFrozenSnapshot() {
+	if s == nil || s.FrozenSnapshots == nil {
+		return
+	}
+	root := s.Store.Root()
+	if root == nil {
+		return
+	}
+	s.mu.RLock()
+	u := s.currentURL
+	t := s.title
+	off := s.scrollOffset
+	s.mu.RUnlock()
+	if u == "" {
+		return
+	}
+	s.FrozenSnapshots.Put(FrozenSnapshot{
+		URL:          u,
+		Title:        t,
+		ScrollOffset: off,
+		Root:         root,
+	})
+}
+
 // SelectedRow returns the highlighted row index for a List or Table node.
 func (s *TabSession) SelectedRow(nodeID fyrebridge.NodeID) int {
 	s.mu.RLock()
@@ -239,20 +391,32 @@ func (s *TabSession) updateRenderMetadata(focusables []fyrebridge.NodeID, overla
 }
 
 // Engine bridges a fyrebridge.Host with TabSessions, lifecycle template resolution,
-// client profile synchronization, and Bubble Tea input dispatch.
+// custom element & modifier registries, native TUI capabilities, client profile
+// synchronization, reachability monitoring, DevTools, and Bubble Tea input dispatch.
 type Engine struct {
 	Host           fyrebridge.Host
 	LifecycleStore *fyrebridge.LifecycleTemplateStore
+	Elements       *ElementRegistry
+	Modifiers      *ModifierRegistry
+	ImageCache     *ImageCache
+	DeepLinks      *DeepLinkRouter
+	Reachability   *ReachabilityMonitor
+	DevTools       *DevToolsServer
 
-	mu          sync.RWMutex
-	profile     fyrebridge.ClientProfile
-	tabs        map[fyrebridge.TabID]*TabSession
-	activeTabID fyrebridge.TabID
-	unsubs      []func()
+	mu           sync.RWMutex
+	profile      fyrebridge.ClientProfile
+	tabs         map[fyrebridge.TabID]*TabSession
+	tabOrder     []fyrebridge.TabID
+	activeTabID  fyrebridge.TabID
+	capabilities map[string]Capability
+	diagnostics  *fyrebridge.DiagnosticSink
+	unsubs       []func()
 }
 
-// NewEngine constructs an Engine wired to host and publishes Bubble Tea dialect
-// capabilities and the initial terminal ClientProfile.
+// NewEngine constructs an Engine wired to host, registers built-in TUI
+// capabilities, wires JS->Native capability & native function hooks, and
+// publishes the Bubble Tea `DialectManifest`, `DialectCapabilities`, and
+// initial terminal `ClientProfile`.
 func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 	if strings.TrimSpace(profile.Dialect) == "" {
 		profile.Dialect = fyrebridge.Dialect
@@ -268,12 +432,38 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 	e := &Engine{
 		Host:           host,
 		LifecycleStore: lifecycleStore,
+		Elements:       NewElementRegistry(),
+		Modifiers:      NewModifierRegistry(),
+		ImageCache:     NewImageCache(64, 4*1024*1024),
+		DeepLinks:      NewDeepLinkRouter(),
 		profile:        profile,
 		tabs:           make(map[fyrebridge.TabID]*TabSession),
+		capabilities:   make(map[string]Capability),
+		diagnostics:    fyrebridge.NewDiagnosticSink(),
+	}
+	e.Reachability = NewReachabilityMonitor(e, nil)
+	e.DevTools = NewDevToolsServer(e)
+
+	// Register the 4 built-in TUI capabilities.
+	builtins := []Capability{
+		NewOSC52Clipboard(nil),
+		NewBellHaptics(nil),
+		NewOSCNotifications(nil),
+		NewTUIFilePicker(""),
+	}
+	for _, capImpl := range builtins {
+		e.capabilities[capImpl.ID()] = capImpl
 	}
 
 	if host != nil {
-		_ = host.SetDialectCapabilities(DialectCapabilities())
+		for _, capImpl := range builtins {
+			_ = host.RegisterCapabilityID(capImpl.ID())
+		}
+		host.SetCapabilityHook(e.dispatchCapabilityHook)
+		host.SetNativeFunctionHook(e.dispatchNativeFunctionHook)
+
+		_ = host.SetDialectCapabilities(e.currentDialectCapabilities())
+		_ = host.RegisterDialectManifest(e.BuildDialectManifest())
 		_ = host.SyncClientProfile(profile)
 
 		e.unsubs = append(e.unsubs,
@@ -282,21 +472,324 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 			host.OnConnectionState(e.handleConnectionState),
 			host.OnDialogRequest(e.handleDialogRequest),
 			host.OnDialogResponse(e.handleDialogResponse),
+			host.OnConsole(e.handleConsole),
 		)
 	}
+
+	e.Elements.setOnChanged(func() {
+		_ = e.SyncDialectManifest()
+	})
+	e.Modifiers.setOnChanged(func() {
+		ClearStyleCache()
+		_ = e.SyncDialectManifest()
+	})
+
 	return e
 }
 
-// Close detaches all host event subscriptions.
+// Close stops background monitors/DevTools, releases tab GeometrySnapshots,
+// and detaches all host event subscriptions.
 func (e *Engine) Close() {
+	if e.Reachability != nil {
+		e.Reachability.Stop()
+	}
+	if e.DevTools != nil {
+		e.DevTools.Stop()
+	}
+
 	e.mu.Lock()
 	unsubs := e.unsubs
 	e.unsubs = nil
+	tabs := make([]*TabSession, 0, len(e.tabs))
+	for _, s := range e.tabs {
+		tabs = append(tabs, s)
+	}
+	e.tabs = make(map[fyrebridge.TabID]*TabSession)
+	e.tabOrder = nil
+	e.activeTabID = 0
 	e.mu.Unlock()
+
 	for _, fn := range unsubs {
 		if fn != nil {
 			fn()
 		}
+	}
+	for _, s := range tabs {
+		s.close()
+	}
+}
+
+// Diagnostics returns the engine's deduplicated 1024-key FYRE-* diagnostic sink.
+func (e *Engine) Diagnostics() *fyrebridge.DiagnosticSink {
+	return e.diagnostics
+}
+
+// RecordDiagnostic emits d into the engine's deduplicated diagnostic sink and
+// optionally records it on tabID's Store.
+func (e *Engine) RecordDiagnostic(tabID fyrebridge.TabID, d fyrebridge.Diagnostic) {
+	if e.diagnostics != nil {
+		e.diagnostics.Emit(d)
+	}
+	if tabID != 0 {
+		if s := e.Session(tabID); s != nil {
+			s.Store.RecordDiagnostic(d)
+		}
+	}
+}
+
+// MARK: - Capabilities, Custom Registries & Dialect Manifest
+
+// RegisterCapability registers a native TUI capability on both Engine and Host
+// and refreshes the published DialectManifest.
+func (e *Engine) RegisterCapability(capImpl Capability) error {
+	if capImpl == nil || strings.TrimSpace(capImpl.ID()) == "" {
+		return fyrebridge.ErrInvalidArgument
+	}
+	id := strings.TrimSpace(capImpl.ID())
+	e.mu.Lock()
+	e.capabilities[id] = capImpl
+	e.mu.Unlock()
+
+	if e.Host != nil {
+		if err := e.Host.RegisterCapabilityID(id); err != nil {
+			return err
+		}
+	}
+	return e.SyncDialectManifest()
+}
+
+// UnregisterCapability removes a native TUI capability from Engine and Host
+// and refreshes the published DialectManifest.
+func (e *Engine) UnregisterCapability(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fyrebridge.ErrInvalidArgument
+	}
+	e.mu.Lock()
+	delete(e.capabilities, id)
+	e.mu.Unlock()
+
+	if e.Host != nil {
+		if err := e.Host.UnregisterCapabilityID(id); err != nil {
+			return err
+		}
+	}
+	return e.SyncDialectManifest()
+}
+
+// Capability returns the registered Capability for id.
+func (e *Engine) Capability(id string) (Capability, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	c, ok := e.capabilities[strings.TrimSpace(id)]
+	return c, ok
+}
+
+// Clipboard returns the registered OSC52Clipboard capability if present.
+func (e *Engine) Clipboard() *OSC52Clipboard {
+	if c, ok := e.Capability("clipboard"); ok {
+		if clip, ok := c.(*OSC52Clipboard); ok {
+			return clip
+		}
+	}
+	return nil
+}
+
+// Haptics returns the registered BellHaptics capability if present.
+func (e *Engine) Haptics() *BellHaptics {
+	if c, ok := e.Capability("haptics"); ok {
+		if h, ok := c.(*BellHaptics); ok {
+			return h
+		}
+	}
+	return nil
+}
+
+// Notifications returns the registered OSCNotifications capability if present.
+func (e *Engine) Notifications() *OSCNotifications {
+	if c, ok := e.Capability("notifications"); ok {
+		if n, ok := c.(*OSCNotifications); ok {
+			return n
+		}
+	}
+	return nil
+}
+
+// FilePicker returns the registered TUIFilePicker capability if present.
+func (e *Engine) FilePicker() *TUIFilePicker {
+	if c, ok := e.Capability("file-picker"); ok {
+		if fp, ok := c.(*TUIFilePicker); ok {
+			return fp
+		}
+	}
+	return nil
+}
+
+// CapabilityIDs returns all registered capability IDs in sorted order.
+func (e *Engine) CapabilityIDs() []string {
+	e.mu.RLock()
+	out := make([]string, 0, len(e.capabilities))
+	for id := range e.capabilities {
+		out = append(out, id)
+	}
+	e.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+// InvokeCapability invokes a registered capability through the host C ABI
+// (`crane_mock_host_invoke_capability` -> cgo hook -> Capability.Invoke).
+func (e *Engine) InvokeCapability(capID, method, payloadJSON string) (string, error) {
+	if e.Host != nil {
+		res, err := e.Host.InvokeCapability(capID, method, payloadJSON)
+		if err != nil {
+			return "", err
+		}
+		var errWrap struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(res), &errWrap) == nil && errWrap.Error != "" {
+			return res, fmt.Errorf("%s", errWrap.Error)
+		}
+		return res, nil
+	}
+	capImpl, ok := e.Capability(capID)
+	if !ok {
+		return "", fmt.Errorf("capability %q not registered", capID)
+	}
+	return capImpl.Invoke(method, payloadJSON)
+}
+
+func (e *Engine) dispatchCapabilityHook(capID, method, payloadJSON string) string {
+	capImpl, ok := e.Capability(capID)
+	if !ok {
+		out, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("capability %q not found", capID)})
+		return string(out)
+	}
+	res, err := capImpl.Invoke(method, payloadJSON)
+	if err != nil {
+		out, _ := json.Marshal(map[string]string{"error": err.Error()})
+		return string(out)
+	}
+	return res
+}
+
+// RegisterElement registers a custom VML element on Engine.Elements and updates the manifest.
+func (e *Engine) RegisterElement(tag string, descriptor ElementDescriptor, renderer ElementRenderer) error {
+	return e.Elements.RegisterElement(tag, descriptor, renderer)
+}
+
+// RegisterModifier registers a custom VSS/Lip Gloss modifier on Engine.Modifiers.
+func (e *Engine) RegisterModifier(name string, allowedTags []string, handler ModifierHandler) {
+	e.Modifiers.RegisterModifier(name, allowedTags, handler)
+}
+
+// RegisterFunction registers a JS->Native element function on Engine.Elements.
+func (e *Engine) RegisterFunction(name string, fn NativeFunction) {
+	e.Elements.RegisterFunction(name, fn)
+}
+
+// InvokeFunction invokes a registered native function through the host C ABI
+// (`crane_mock_host_invoke_native_function` -> cgo hook -> NativeFunction).
+func (e *Engine) InvokeFunction(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID, fnName, argJSON string) (string, error) {
+	if e.Host != nil {
+		res, err := e.Host.InvokeNativeFunction(tabID, nodeID, fnName, argJSON)
+		if err != nil {
+			return "", err
+		}
+		var errWrap struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(res), &errWrap) == nil && errWrap.Error != "" {
+			return res, fmt.Errorf("%s", errWrap.Error)
+		}
+		return res, nil
+	}
+	return e.Elements.InvokeFunction(tabID, nodeID, fnName, argJSON)
+}
+
+func (e *Engine) dispatchNativeFunctionHook(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID, fnName, argJSON string) string {
+	res, err := e.Elements.InvokeFunction(tabID, nodeID, fnName, argJSON)
+	if err != nil {
+		out, _ := json.Marshal(map[string]string{"error": err.Error()})
+		return string(out)
+	}
+	return res
+}
+
+// BuildDialectManifest constructs the complete `FYRE_WIRE_V1` DialectManifest
+// describing all built-in + custom elements, modifiers, native functions, and capabilities.
+func (e *Engine) BuildDialectManifest() fyrebridge.DialectManifest {
+	descs := e.Elements.Descriptors()
+	elems := make([]fyrebridge.ElementDefinitionSpec, len(descs))
+	for i, d := range descs {
+		elems[i] = d.ToWireSpec()
+	}
+
+	modSet := make(map[string]struct{})
+	for _, m := range SupportedModifiers() {
+		modSet[m] = struct{}{}
+	}
+	for _, m := range e.Modifiers.ModifierNames() {
+		modSet[m] = struct{}{}
+	}
+	mods := make([]string, 0, len(modSet))
+	for m := range modSet {
+		mods = append(mods, m)
+	}
+	sort.Strings(mods)
+
+	return fyrebridge.DialectManifest{
+		Dialect:         fyrebridge.Dialect,
+		ContentType:     fyrebridge.VMLMediaType,
+		VSSMediaType:    fyrebridge.VSSMediaType,
+		Elements:        elems,
+		Modifiers:       mods,
+		NativeFunctions: e.Elements.FunctionNames(),
+		CapabilityIDs:   e.CapabilityIDs(),
+	}
+}
+
+func (e *Engine) currentDialectCapabilities() *fyrebridge.DialectCapabilities {
+	elems := append([]string{"vml", "head", "body"}, e.Elements.ElementNames()...)
+	mods := append([]string(nil), SupportedModifiers()...)
+	mods = append(mods, e.Modifiers.ModifierNames()...)
+	reg := e.Modifiers
+	return fyrebridge.NewDialectCapabilities(
+		fyrebridge.Dialect,
+		elems,
+		mods,
+		func(signature string) bool {
+			trimmed := strings.TrimSpace(signature)
+			if trimmed == "" {
+				return false
+			}
+			opts := DefaultStyleApplyOptions()
+			opts.Registry = reg
+			_, hints := ApplyModifiersWithOptions(lipgloss.NewStyle(), []string{trimmed}, opts)
+			return len(hints.Diagnostics) == 0
+		},
+	)
+}
+
+// SyncDialectManifest republishes both DialectManifest and DialectCapabilities to Host.
+func (e *Engine) SyncDialectManifest() error {
+	if e.Host == nil {
+		return nil
+	}
+	_ = e.Host.SetDialectCapabilities(e.currentDialectCapabilities())
+	return e.Host.RegisterDialectManifest(e.BuildDialectManifest())
+}
+
+// StartDevTools starts the local HTTP/JSON-RPC/MCP DevTools server backed by the host.
+func (e *Engine) StartDevTools(opts fyrebridge.DevToolsOptions) (fyrebridge.DevToolsInfo, error) {
+	return e.DevTools.Start(opts)
+}
+
+// StopDevTools stops the local DevTools server and notifies the host.
+func (e *Engine) StopDevTools() {
+	if e.DevTools != nil {
+		e.DevTools.Stop()
 	}
 }
 
@@ -337,6 +830,7 @@ func (e *Engine) CreateTab(initialURL string) (*TabSession, error) {
 	session := newTabSession(id)
 	e.mu.Lock()
 	e.tabs[id] = session
+	e.tabOrder = append(e.tabOrder, id)
 	if e.activeTabID == 0 {
 		e.activeTabID = id
 	}
@@ -353,15 +847,24 @@ func (e *Engine) CreateTab(initialURL string) (*TabSession, error) {
 // CloseTab closes tabID on the host and removes its session.
 func (e *Engine) CloseTab(tabID fyrebridge.TabID) error {
 	e.mu.Lock()
+	sess := e.tabs[tabID]
 	delete(e.tabs, tabID)
-	if e.activeTabID == tabID {
-		e.activeTabID = 0
-		for id := range e.tabs {
-			e.activeTabID = id
+	for i, id := range e.tabOrder {
+		if id == tabID {
+			e.tabOrder = append(e.tabOrder[:i], e.tabOrder[i+1:]...)
 			break
 		}
 	}
+	if e.activeTabID == tabID {
+		e.activeTabID = 0
+		if len(e.tabOrder) > 0 {
+			e.activeTabID = e.tabOrder[0]
+		}
+	}
 	e.mu.Unlock()
+	if sess != nil {
+		sess.close()
+	}
 	if e.Host == nil {
 		return nil
 	}
@@ -391,9 +894,11 @@ func (e *Engine) SetActiveTab(tabID fyrebridge.TabID) {
 	e.mu.Unlock()
 }
 
-// Navigate navigates tabID to rawURL, resetting scroll offset on transition.
+// Navigate navigates tabID to rawURL, capturing a frozen back-stack snapshot
+// and resetting scroll offset on transition.
 func (e *Engine) Navigate(tabID fyrebridge.TabID, rawURL string) error {
 	if s := e.Session(tabID); s != nil {
+		s.captureFrozenSnapshot()
 		s.SetScrollOffset(0)
 	}
 	if e.Host == nil {
@@ -405,6 +910,7 @@ func (e *Engine) Navigate(tabID fyrebridge.TabID, rawURL string) error {
 // GoBack navigates tabID backward one history entry.
 func (e *Engine) GoBack(tabID fyrebridge.TabID) error {
 	if s := e.Session(tabID); s != nil {
+		s.captureFrozenSnapshot()
 		s.SetScrollOffset(0)
 	}
 	if e.Host == nil {
@@ -416,12 +922,287 @@ func (e *Engine) GoBack(tabID fyrebridge.TabID) error {
 // GoForward navigates tabID forward one history entry.
 func (e *Engine) GoForward(tabID fyrebridge.TabID) error {
 	if s := e.Session(tabID); s != nil {
+		s.captureFrozenSnapshot()
 		s.SetScrollOffset(0)
 	}
 	if e.Host == nil {
 		return fyrebridge.ErrTabNotFound
 	}
 	return e.Host.GoForward(tabID)
+}
+
+// GoHistory traverses tabID's history stack by an arbitrary signed delta.
+func (e *Engine) GoHistory(tabID fyrebridge.TabID, delta int) error {
+	if s := e.Session(tabID); s != nil {
+		s.captureFrozenSnapshot()
+		s.SetScrollOffset(0)
+	}
+	if e.Host == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	return e.Host.GoHistory(tabID, delta)
+}
+
+// RequestResync requests a full state resynchronization for tabID from the Host.
+func (e *Engine) RequestResync(tabID fyrebridge.TabID) error {
+	if e.Host == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	return e.Host.RequestResync(tabID)
+}
+
+// SameDocumentReplace replaces tabID's current URL & title in place without
+// pushing a new history entry or tearing down the DOM tree.
+func (e *Engine) SameDocumentReplace(tabID fyrebridge.TabID, rawURL, title string) error {
+	if e.Host == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	if p, ok := e.Host.(sameDocReplaceProvider); ok {
+		return p.SameDocumentReplace(tabID, rawURL, title)
+	}
+	if s := e.Session(tabID); s != nil {
+		s.mu.Lock()
+		s.currentURL = rawURL
+		if title != "" {
+			s.title = title
+		}
+		s.presentationHint = fyrebridge.PresentationReplace
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// ShowFrozenSnapshot activates the cached LRU frozen snapshot for url on tabID.
+// While showing a frozen snapshot, non-navigation input events are suppressed
+// (`FYRE-EVT-002`) until a live commit replaces the root or ClearFrozenSnapshot is called.
+func (e *Engine) ShowFrozenSnapshot(tabID fyrebridge.TabID, url string) bool {
+	s := e.Session(tabID)
+	if s == nil || s.FrozenSnapshots == nil {
+		return false
+	}
+	snap, ok := s.FrozenSnapshots.Get(url)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	s.showingFrozen = true
+	s.frozenRoot = snap.Root
+	s.scrollOffset = snap.ScrollOffset
+	s.mu.Unlock()
+	return true
+}
+
+// ClearFrozenSnapshot exits frozen back-stack snapshot display mode on tabID.
+func (e *Engine) ClearFrozenSnapshot(tabID fyrebridge.TabID) {
+	if s := e.Session(tabID); s != nil {
+		s.mu.Lock()
+		s.showingFrozen = false
+		s.frozenRoot = nil
+		s.mu.Unlock()
+	}
+}
+
+// SetPreferences propagates user accessibility/appearance preferences to the
+// Host and updates the active ClientProfile reactively.
+func (e *Engine) SetPreferences(prefs fyrebridge.UserPreferences) error {
+	if e.Host != nil {
+		if err := e.Host.SetPreferences(prefs); err != nil {
+			return err
+		}
+	}
+	p := e.Profile()
+	if prefs.ColorScheme != "" {
+		p.ColorScheme = prefs.ColorScheme
+	}
+	p.ReducedMotion = prefs.ReducedMotion
+	p.HighContrast = prefs.HighContrast
+	return e.SyncClientProfile(p)
+}
+
+// SetVisibility informs the Host whether tabID is currently visible.
+func (e *Engine) SetVisibility(tabID fyrebridge.TabID, visible bool) error {
+	if e.Host == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	return e.Host.SetVisibility(tabID, visible)
+}
+
+// FlushStorage triggers persistent storage flushing on the Host.
+func (e *Engine) FlushStorage() error {
+	if e.Host == nil {
+		return nil
+	}
+	return e.Host.FlushStorage()
+}
+
+// HandleMemoryPressure notifies the Host of memory pressure and reclaims client
+// caches: clears the 512-entry style LRU, shrinks/clears ImageCache and frozen
+// back-stack snapshots, and invokes Store.ShrinkIfNeeded() on all open tabs.
+func (e *Engine) HandleMemoryPressure(level fyrebridge.MemoryPressureLevel) error {
+	ClearStyleCache()
+	if e.ImageCache != nil {
+		if level >= fyrebridge.MemoryPressureCritical {
+			e.ImageCache.Clear()
+		} else {
+			e.ImageCache.ShrinkHalf()
+		}
+	}
+
+	e.mu.RLock()
+	tabs := make([]*TabSession, 0, len(e.tabs))
+	for _, s := range e.tabs {
+		tabs = append(tabs, s)
+	}
+	e.mu.RUnlock()
+
+	for _, s := range tabs {
+		s.Store.ShrinkIfNeeded()
+		if s.FrozenSnapshots != nil {
+			if level >= fyrebridge.MemoryPressureCritical {
+				s.FrozenSnapshots.Clear()
+			} else {
+				s.FrozenSnapshots.EvictHalf()
+			}
+		}
+		if level >= fyrebridge.MemoryPressureCritical && s.Transitions != nil {
+			s.Transitions.Reset()
+		}
+	}
+
+	if e.Host != nil {
+		return e.Host.NotifyMemoryPressure(level)
+	}
+	return nil
+}
+
+// SaveSessionState serializes all open tabs into a bounded <= 64 KB JSON
+// RestorableSessionState snapshot.
+func (e *Engine) SaveSessionState() ([]byte, error) {
+	e.mu.RLock()
+	order := append([]fyrebridge.TabID(nil), e.tabOrder...)
+	activeID := e.activeTabID
+	tabsMap := make(map[fyrebridge.TabID]*TabSession, len(e.tabs))
+	for id, s := range e.tabs {
+		tabsMap[id] = s
+	}
+	e.mu.RUnlock()
+
+	st := RestorableSessionState{
+		Version: 1,
+		Tabs:    make([]RestorableTabState, 0, len(order)),
+	}
+	for i, id := range order {
+		s := tabsMap[id]
+		if s == nil {
+			continue
+		}
+		if id == activeID {
+			st.ActiveTabIdx = len(st.Tabs)
+		}
+		s.mu.RLock()
+		rt := RestorableTabState{
+			URL:          s.currentURL,
+			Title:        s.title,
+			ScrollOffset: s.scrollOffset,
+			History:      append([]string(nil), s.historyURLs...),
+		}
+		focusedID := s.focusedNodeID
+		s.mu.RUnlock()
+
+		if focusedID != 0 {
+			if n := s.Store.Node(focusedID); n != nil {
+				if domID, ok := n.Attr("id"); ok {
+					rt.FocusedDOMID = domID
+				}
+			}
+		}
+		rt.FormValues = collectFormValues(s.Store.Root())
+		st.Tabs = append(st.Tabs, rt)
+		_ = i
+	}
+	return st.MarshalBounded()
+}
+
+// RestoreSessionState restores tabs, scroll offsets, and focus from a bounded
+// <= 64 KB JSON RestorableSessionState payload.
+func (e *Engine) RestoreSessionState(data []byte) error {
+	st, err := UnmarshalRestorableSessionState(data)
+	if err != nil {
+		return err
+	}
+	if len(st.Tabs) == 0 {
+		return nil
+	}
+	var restoredIDs []fyrebridge.TabID
+	for _, rt := range st.Tabs {
+		sess, navErr := e.CreateTab(rt.URL)
+		if sess == nil {
+			return navErr
+		}
+		sess.SetScrollOffset(rt.ScrollOffset)
+		if rt.FocusedDOMID != "" {
+			if n := sess.Store.FindByAttrID(rt.FocusedDOMID); n != nil {
+				e.SetFocus(sess.ID, n.ID)
+			}
+		}
+		for domID, val := range rt.FormValues {
+			if n := sess.Store.FindByAttrID(domID); n != nil {
+				_ = e.DispatchInput(sess.ID, fyrebridge.EditControlEvent{
+					NodeID: n.ID,
+					State:  fyrebridge.TextControlState(val),
+				})
+			}
+		}
+		restoredIDs = append(restoredIDs, sess.ID)
+	}
+	if st.ActiveTabIdx >= 0 && st.ActiveTabIdx < len(restoredIDs) {
+		e.SetActiveTab(restoredIDs[st.ActiveTabIdx])
+	}
+	return nil
+}
+
+func collectFormValues(root *fyrebridge.SubtreeNode) map[string]string {
+	if root == nil {
+		return nil
+	}
+	var vals map[string]string
+	stack := []*fyrebridge.SubtreeNode{root}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		if cur.Kind == fyrebridge.NodeKindElement && cur.ControlState != nil && cur.ControlState.Kind == fyrebridge.ControlStateText {
+			if domID, ok := cur.Attr("id"); ok && domID != "" && cur.ControlState.Text != "" {
+				if vals == nil {
+					vals = make(map[string]string)
+				}
+				vals[domID] = cur.ControlState.Text
+			}
+		}
+		for i := len(cur.Children) - 1; i >= 0; i-- {
+			if cur.Children[i] != nil {
+				stack = append(stack, cur.Children[i])
+			}
+		}
+	}
+	return vals
+}
+
+func (e *Engine) reloadDisconnectedTabs() {
+	e.mu.RLock()
+	tabs := make([]*TabSession, 0, len(e.tabs))
+	for _, s := range e.tabs {
+		tabs = append(tabs, s)
+	}
+	e.mu.RUnlock()
+
+	for _, s := range tabs {
+		if s.ConnectionState().Kind == fyrebridge.ConnectionDisconnected {
+			_ = e.Reload(s.ID)
+		}
+	}
 }
 
 // Reload reloads the active URL of tabID. If the previous navigation failed
@@ -464,12 +1245,153 @@ func (e *Engine) HistoryDepth(tabID fyrebridge.TabID) int {
 	return 0
 }
 
-// DispatchInput dispatches an InputEvent to the underlying Host.
+// DispatchInput validates and dispatches an InputEvent to the underlying Host.
+// Suppresses non-navigation events while showing a frozen back-stack snapshot
+// (`FYRE-EVT-002`) and validates CustomEvent JSON detail (`FYRE-EVT-001`).
 func (e *Engine) DispatchInput(tabID fyrebridge.TabID, event fyrebridge.InputEvent) error {
+	if s := e.Session(tabID); s != nil && s.IsShowingFrozenSnapshot() {
+		e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
+			Severity: fyrebridge.DiagnosticWarning,
+			Code:     fyrebridge.DiagEventDropped,
+			Message:  fmt.Sprintf("suppressed %T while displaying frozen back-stack snapshot", event),
+		})
+		return nil
+	}
+	if ce, ok := event.(fyrebridge.CustomEvent); ok && strings.TrimSpace(ce.Detail) != "" {
+		if !json.Valid([]byte(ce.Detail)) {
+			err := fmt.Errorf("%s: CustomEvent %q has invalid JSON detail", fyrebridge.DiagEventInvalidJSON, ce.Name)
+			e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
+				Severity: fyrebridge.DiagnosticError,
+				Code:     fyrebridge.DiagEventInvalidJSON,
+				Message:  err.Error(),
+				NodeID:   ce.NodeID,
+			})
+			return err
+		}
+	}
 	if e.Host == nil {
 		return fyrebridge.ErrTabNotFound
 	}
 	return e.Host.DispatchInput(tabID, event)
+}
+
+// BindAttribute performs an optimistic local Store attribute mutation for a
+// two-way `$binding` attribute and dispatches AttributeMutationEvent to Host.
+func (e *Engine) BindAttribute(
+	tabID fyrebridge.TabID,
+	nodeID fyrebridge.NodeID,
+	attrName string,
+	value *string,
+	eventName string,
+	detailJSON string,
+) error {
+	s := e.Session(tabID)
+	if s == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	if detailJSON != "" && !json.Valid([]byte(detailJSON)) {
+		err := fmt.Errorf("%s: AttributeMutationEvent %q has invalid JSON detail", fyrebridge.DiagEventInvalidJSON, attrName)
+		e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
+			Severity: fyrebridge.DiagnosticError,
+			Code:     fyrebridge.DiagEventInvalidJSON,
+			Message:  err.Error(),
+			NodeID:   nodeID,
+		})
+		return err
+	}
+	// Optimistic local store update for zero-latency TUI reactivity.
+	s.Store.OptimisticSetAttribute(nodeID, attrName, value)
+
+	if eventName == "" {
+		eventName = "change"
+	}
+	return e.DispatchInput(tabID, fyrebridge.AttributeMutationEvent{
+		NodeID:    nodeID,
+		Name:      attrName,
+		Value:     value,
+		EventName: eventName,
+		Detail:    detailJSON,
+	})
+}
+
+// SetHover updates the hovered NodeID on tabID and dispatches HoverEvent leave/enter
+// transitions to the Host so VSS `:hover` rules react live.
+func (e *Engine) SetHover(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) error {
+	s := e.Session(tabID)
+	if s == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	prev := s.HoveredNodeID()
+	if prev == nodeID {
+		return nil
+	}
+	s.SetHoveredNodeID(nodeID)
+	if prev != 0 {
+		if err := e.DispatchInput(tabID, fyrebridge.HoverEvent{NodeID: prev, Hovering: false}); err != nil {
+			return err
+		}
+	}
+	if nodeID != 0 {
+		if err := e.DispatchInput(tabID, fyrebridge.HoverEvent{NodeID: nodeID, Hovering: true}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DispatchPaste handles terminal bracketed-paste text by emitting an IMEEvent
+// (phase=end) for the focused text control and inserting the pasted text.
+func (e *Engine) DispatchPaste(tabID fyrebridge.TabID, text string) error {
+	if text == "" {
+		return nil
+	}
+	s := e.Session(tabID)
+	if s == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	if dlg := s.ActiveDialog(); dlg != nil && dlg.Kind == fyrebridge.DialogPrompt {
+		s.SetDialogPromptValue(s.DialogPromptValue() + text)
+		return nil
+	}
+	nodeID := s.FocusedNodeID()
+	if nodeID == 0 {
+		return nil
+	}
+	if err := e.DispatchInput(tabID, fyrebridge.IMEEvent{
+		NodeID: nodeID,
+		Phase:  fyrebridge.IMEPhaseEnd,
+		Text:   text,
+	}); err != nil {
+		return err
+	}
+	if e.IsFocusedTextInput(tabID) {
+		_, err := e.EditFocusedText(tabID, "insert", text)
+		return err
+	}
+	return nil
+}
+
+// maybeEmitBinding checks whether node declares a two-way binding for attrName
+// via `$<attr>` (programmatic op), `bind:<attr>` / `data-bind-<attr>` (XML-safe),
+// or a `$`-prefixed binding expression, and invokes BindAttribute automatically.
+func (e *Engine) maybeEmitBinding(tabID fyrebridge.TabID, node *fyrebridge.SubtreeNode, attrName, newValue, eventName string) {
+	if node == nil || node.ID == 0 {
+		return
+	}
+	hasBinding := false
+	if _, ok := node.Attr("$" + attrName); ok {
+		hasBinding = true
+	} else if _, ok := node.Attr("bind:" + attrName); ok {
+		hasBinding = true
+	} else if _, ok := node.Attr("data-bind-" + attrName); ok {
+		hasBinding = true
+	} else if v, ok := node.Attr(attrName); ok && strings.HasPrefix(strings.TrimSpace(v), "$") {
+		hasBinding = true
+	}
+	if hasBinding {
+		val := newValue
+		_ = e.BindAttribute(tabID, node.ID, attrName, &val, eventName, "")
+	}
 }
 
 // RespondDialog resolves the active dialog on tabID and notifies the Host.
@@ -617,7 +1539,7 @@ func (e *Engine) ClickHit(tabID fyrebridge.TabID, hit HitRect, relX int) error {
 		}
 		return nil
 
-	case "button", "checkbox", "toggle", "radio", "tab", "link", "modal-close":
+	case "button", "checkbox", "toggle", "switch", "radio", "select", "tab", "link", "modal-close":
 		if hit.NodeID != 0 {
 			e.FocusNode(tabID, hit.NodeID)
 		}
@@ -662,7 +1584,7 @@ func (e *Engine) ClickHit(tabID fyrebridge.TabID, hit HitRect, relX int) error {
 		}
 		return e.ActivateNode(tabID, hit.NodeID)
 
-	case "slider", "stepper":
+	case "slider", "stepper", "numberinput":
 		if hit.NodeID == 0 {
 			return nil
 		}
@@ -726,18 +1648,19 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 	}
 
 	node := s.Store.Node(nodeID)
-	if node == nil || node.InteractionStates.Has(fyrebridge.InteractionDisabled) {
+	if node == nil || isARIADisabled(node) {
 		return nil
 	}
 
 	switch node.Tag {
-	case "Checkbox", "Toggle":
+	case "Checkbox", "Toggle", "Switch":
 		nextVal := true
 		if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateBool {
 			nextVal = !node.ControlState.Bool
 		} else if v, ok := node.Attr("checked"); ok {
 			nextVal = !isTruthyAttr(v)
 		}
+		e.maybeEmitBinding(tabID, node, "checked", strconv.FormatBool(nextVal), "change")
 		if err := e.DispatchInput(tabID, fyrebridge.EditControlEvent{
 			NodeID: nodeID,
 			State:  fyrebridge.BoolControlState(nextVal),
@@ -746,7 +1669,7 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		}
 		return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: nodeID})
 
-	case "RadioItem":
+	case "RadioItem", "Radio":
 		val, _ := node.Attr("value")
 		if val == "" {
 			val = strings.TrimSpace(node.TextContent())
@@ -754,13 +1677,23 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		parentID := s.Store.ParentID(nodeID)
 		if parentID != 0 {
 			if parent := s.Store.Node(parentID); parent != nil && parent.Tag == "RadioGroup" {
+				e.maybeEmitBinding(tabID, parent, "value", val, "change")
 				_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
 					NodeID: parentID,
 					State:  fyrebridge.SelectionControlState(val),
 				})
 			}
+		} else if node.Tag == "Radio" {
+			e.maybeEmitBinding(tabID, node, "checked", "true", "change")
+			_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
+				NodeID: nodeID,
+				State:  fyrebridge.BoolControlState(true),
+			})
 		}
 		return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: nodeID})
+
+	case "Select":
+		return e.cycleSelectOption(tabID, node, +1)
 
 	case "Tab":
 		val, _ := node.Attr("value")
@@ -826,7 +1759,7 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		}
 		return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: nodeID})
 
-	case "Slider", "Stepper":
+	case "Slider", "Stepper", "NumberInput":
 		return e.AdjustFocusedRange(tabID, +1)
 
 	case "Link":
@@ -841,17 +1774,27 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 	}
 }
 
-// IsFocusedTextInput reports whether the currently focused control in tabID is a TextInput.
+func isTextInputTag(tag string) bool {
+	switch tag {
+	case "TextInput", "Input", "TextArea", "SearchBar", "SearchInput":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsFocusedTextInput reports whether the currently focused control in tabID is a text input.
 func (e *Engine) IsFocusedTextInput(tabID fyrebridge.TabID) bool {
 	s := e.Session(tabID)
 	if s == nil {
 		return false
 	}
 	n := s.Store.Node(s.FocusedNodeID())
-	return n != nil && n.Tag == "TextInput" && !n.InteractionStates.Has(fyrebridge.InteractionDisabled)
+	return n != nil && isTextInputTag(n.Tag) && !isARIADisabled(n)
 }
 
-// EditFocusedText applies a character insertion, backspace, or clear to a focused TextInput.
+// EditFocusedText applies a character insertion, newline (for TextArea), backspace,
+// or clear to a focused text input control, honoring `$value` two-way bindings.
 func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text string) (bool, error) {
 	s := e.Session(tabID)
 	if s == nil {
@@ -859,7 +1802,7 @@ func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text str
 	}
 	nodeID := s.FocusedNodeID()
 	n := s.Store.Node(nodeID)
-	if n == nil || n.Tag != "TextInput" || n.InteractionStates.Has(fyrebridge.InteractionDisabled) {
+	if n == nil || !isTextInputTag(n.Tag) || isARIADisabled(n) {
 		return false, nil
 	}
 
@@ -877,6 +1820,12 @@ func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text str
 			return false, nil
 		}
 		next = cur + text
+	case "newline":
+		if n.Tag == "TextArea" {
+			next = cur + "\n"
+		} else {
+			return false, nil
+		}
 	case "backspace":
 		runes := []rune(cur)
 		if len(runes) > 0 {
@@ -891,6 +1840,7 @@ func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text str
 	if next == cur {
 		return true, nil
 	}
+	e.maybeEmitBinding(tabID, n, "value", next, "input")
 	err := e.DispatchInput(tabID, fyrebridge.EditControlEvent{
 		NodeID: nodeID,
 		State:  fyrebridge.TextControlState(next),
@@ -898,7 +1848,38 @@ func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text str
 	return true, err
 }
 
-// AdjustFocusedRange increments or decrements a focused Slider or Stepper by steps.
+func (e *Engine) cycleSelectOption(tabID fyrebridge.TabID, node *fyrebridge.SubtreeNode, delta int) error {
+	opts := elementChildrenByTag(node, "Option")
+	if len(opts) == 0 {
+		return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: node.ID})
+	}
+	curVal := ""
+	if node.ControlState != nil && len(node.ControlState.Selection) > 0 {
+		curVal = node.ControlState.Selection[0]
+	} else {
+		curVal = attrOr(node, "value", attrOr(node, "selected", ""))
+	}
+	curIdx := 0
+	for i, opt := range opts {
+		ov := attrOr(opt, "value", strings.TrimSpace(opt.TextContent()))
+		if ov == curVal {
+			curIdx = i
+			break
+		}
+	}
+	nextIdx := (curIdx + delta + len(opts)) % len(opts)
+	nextVal := attrOr(opts[nextIdx], "value", strings.TrimSpace(opts[nextIdx].TextContent()))
+	e.maybeEmitBinding(tabID, node, "value", nextVal, "change")
+	if err := e.DispatchInput(tabID, fyrebridge.EditControlEvent{
+		NodeID: node.ID,
+		State:  fyrebridge.SelectionControlState(nextVal),
+	}); err != nil {
+		return err
+	}
+	return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: node.ID})
+}
+
+// AdjustFocusedRange increments or decrements a focused Slider, Stepper, NumberInput, or Select by steps.
 func (e *Engine) AdjustFocusedRange(tabID fyrebridge.TabID, steps int) error {
 	s := e.Session(tabID)
 	if s == nil {
@@ -906,7 +1887,13 @@ func (e *Engine) AdjustFocusedRange(tabID fyrebridge.TabID, steps int) error {
 	}
 	nodeID := s.FocusedNodeID()
 	n := s.Store.Node(nodeID)
-	if n == nil || (n.Tag != "Slider" && n.Tag != "Stepper") || n.InteractionStates.Has(fyrebridge.InteractionDisabled) {
+	if n == nil || isARIADisabled(n) {
+		return nil
+	}
+	if n.Tag == "Select" {
+		return e.cycleSelectOption(tabID, n, steps)
+	}
+	if n.Tag != "Slider" && n.Tag != "Stepper" && n.Tag != "NumberInput" {
 		return nil
 	}
 
@@ -957,6 +1944,7 @@ func (e *Engine) AdjustFocusedRange(tabID fyrebridge.TabID, steps int) error {
 	}
 	// Clean floating-point drift for crisp display.
 	next = math.Round(next*1000) / 1000
+	e.maybeEmitBinding(tabID, n, "value", strconv.FormatFloat(next, 'f', -1, 64), "input")
 
 	return e.DispatchInput(tabID, fyrebridge.EditControlEvent{
 		NodeID: nodeID,
@@ -1028,7 +2016,71 @@ func (e *Engine) handleCommit(commit fyrebridge.RenderCommit) {
 	if s == nil {
 		return
 	}
+
+	hasReplaceRoot := false
+	for _, op := range commit.Ops {
+		if _, ok := op.(fyrebridge.ReplaceRootOp); ok {
+			hasReplaceRoot = true
+			break
+		}
+	}
+
+	// Commit sequence-gap / wrap validation (`FYRE-BRIDGE-001` -> RequestResync).
+	needResync := false
+	var prevSeq uint64
+	s.mu.Lock()
+	if hasReplaceRoot {
+		s.showingFrozen = false
+		s.frozenRoot = nil
+		if commit.Revision > 0 {
+			s.lastCommitSeq = commit.Revision
+		}
+	} else if commit.Revision > 0 {
+		if s.lastCommitSeq > 0 && commit.Revision != s.lastCommitSeq+1 {
+			prevSeq = s.lastCommitSeq
+			needResync = true
+		}
+		s.lastCommitSeq = commit.Revision
+	}
+	s.mu.Unlock()
+
 	s.Store.ApplyCommit(commit)
+
+	for _, d := range commit.Diagnostics {
+		if e.diagnostics != nil {
+			e.diagnostics.Emit(d)
+		}
+	}
+
+	if needResync {
+		diag := fyrebridge.Diagnostic{
+			Severity: fyrebridge.DiagnosticWarning,
+			Code:     fyrebridge.DiagBridgeSeqGap,
+			Message:  fmt.Sprintf("commit sequence discontinuity on tab %d: expected %d, got %d; requesting resync", commit.TabID, prevSeq+1, commit.Revision),
+		}
+		e.RecordDiagnostic(commit.TabID, diag)
+		_ = e.RequestResync(commit.TabID)
+	}
+}
+
+func (e *Engine) handleConsole(ev fyrebridge.ConsoleEvent) {
+	sev := fyrebridge.DiagnosticInfo
+	switch ev.Level {
+	case fyrebridge.ConsoleWarning:
+		sev = fyrebridge.DiagnosticWarning
+	case fyrebridge.ConsoleError:
+		sev = fyrebridge.DiagnosticError
+	}
+	diag := fyrebridge.Diagnostic{
+		Severity: sev,
+		Code:     fyrebridge.DiagConsole,
+		Message:  fmt.Sprintf("[%s] %s", ev.Level.String(), ev.Message),
+	}
+	var activeID fyrebridge.TabID
+	if sess := e.ActiveSession(); sess != nil {
+		activeID = sess.ID
+	}
+	e.RecordDiagnostic(activeID, diag)
 }
 
 func (e *Engine) handleNavigation(ev fyrebridge.NavigationEvent) {
@@ -1043,27 +2095,55 @@ func (e *Engine) handleNavigation(ev fyrebridge.NavigationEvent) {
 		if ev.URL != "" {
 			s.currentURL = ev.URL
 		}
-	case fyrebridge.NavigationCommitted:
+	case fyrebridge.NavigationSameDocumentReplace:
+		if ev.URL != "" {
+			s.currentURL = ev.URL
+			if len(s.historyURLs) > 0 {
+				idx := ev.EntryIndex
+				if idx < 0 || idx >= len(s.historyURLs) {
+					idx = len(s.historyURLs) - 1
+				}
+				s.historyURLs[idx] = ev.URL
+			}
+		}
+		if ev.Title != "" {
+			s.title = ev.Title
+		}
+		s.presentationHint = fyrebridge.PresentationReplace
+		s.canGoBack = ev.CanGoBack
+		s.canGoForward = ev.CanGoForward
+	case fyrebridge.NavigationCommitted, fyrebridge.NavigationSameDocumentPush, fyrebridge.NavigationSameDocumentTraverse:
 		s.currentURL = ev.URL
 		if ev.Title != "" {
 			s.title = ev.Title
 		}
+		s.presentationHint = ev.PresentationHint
 		s.canGoBack = ev.CanGoBack
 		s.canGoForward = ev.CanGoForward
 		if ev.EntryIndex >= 0 {
 			if ev.PresentationHint == fyrebridge.PresentationPopToRoot {
 				s.historyDepth = 1
+				s.historyURLs = []string{ev.URL}
 			} else if ev.EntryIndex+1 > s.historyDepth {
 				s.historyDepth = ev.EntryIndex + 1
+				s.historyURLs = append(s.historyURLs, ev.URL)
 			} else if ev.PresentationHint == fyrebridge.PresentationPush {
 				s.historyDepth = ev.EntryIndex + 1
+				if ev.EntryIndex < len(s.historyURLs) {
+					s.historyURLs = append(s.historyURLs[:ev.EntryIndex], ev.URL)
+				} else {
+					s.historyURLs = append(s.historyURLs, ev.URL)
+				}
 			}
 		}
+		s.showingFrozen = false
+		s.frozenRoot = nil
 		s.lastNavError = ""
 		s.lastNavStatusCode = 0
 		s.lastNavFailedURL = ""
 		s.lastNavIsOffline = false
 		s.focusedNodeID = 0
+		s.hoveredNodeID = 0
 		s.selectedRows = make(map[fyrebridge.NodeID]int)
 	case fyrebridge.NavigationFailed:
 		s.lastNavError = ev.Error

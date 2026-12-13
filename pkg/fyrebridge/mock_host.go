@@ -12,11 +12,16 @@ import (
 
 // Common sentinel errors returned by Host operations.
 var (
-	ErrTabNotFound     = errors.New("fyrebridge: tab not found")
-	ErrCannotGoBack    = errors.New("fyrebridge: cannot go back in tab history")
-	ErrCannotGoForward = errors.New("fyrebridge: cannot go forward in tab history")
-	ErrEmptyHistory    = errors.New("fyrebridge: tab has no navigation history")
-	ErrDialogNotFound  = errors.New("fyrebridge: dialog request not found")
+	ErrTabNotFound          = errors.New("fyrebridge: tab not found")
+	ErrCannotGoBack         = errors.New("fyrebridge: cannot go back in tab history")
+	ErrCannotGoForward      = errors.New("fyrebridge: cannot go forward in tab history")
+	ErrEmptyHistory         = errors.New("fyrebridge: tab has no navigation history")
+	ErrDialogNotFound       = errors.New("fyrebridge: dialog request not found")
+	ErrInvalidArgument      = errors.New("fyrebridge: invalid argument")
+	ErrHostShutdown         = errors.New("fyrebridge: host is shut down")
+	ErrCapabilityFailed     = errors.New("fyrebridge: capability invocation failed")
+	ErrNativeFunctionFailed = errors.New("fyrebridge: native function invocation failed")
+	ErrDevToolsFailed       = errors.New("fyrebridge: devtools operation failed")
 )
 
 // HostNavigationError is returned when navigation fails due to offline status,
@@ -51,8 +56,10 @@ type Host interface {
 	Navigate(tabID TabID, rawURL string) error
 	GoBack(tabID TabID) error
 	GoForward(tabID TabID) error
+	GoHistory(tabID TabID, delta int) error
 	Reload(tabID TabID) error
 	PopToRoot(tabID TabID) error
+	RequestResync(tabID TabID) error
 
 	DispatchInput(tabID TabID, event InputEvent) error
 	EmitOps(tabID TabID, ops []RenderOp) (RenderCommit, error)
@@ -63,6 +70,23 @@ type Host interface {
 
 	SyncClientProfile(profile ClientProfile) error
 	SetDialectCapabilities(caps *DialectCapabilities) error
+	RegisterDialectManifest(manifest DialectManifest) error
+	SetPreferences(prefs UserPreferences) error
+	SetNetworkReachability(state ReachabilityState) error
+	SetViewport(tabID TabID, metrics ViewportMetrics) error
+	SetVisibility(tabID TabID, visible bool) error
+	NotifyMemoryPressure(level MemoryPressureLevel) error
+	FlushStorage() error
+
+	RegisterCapabilityID(id string) error
+	UnregisterCapabilityID(id string) error
+	SetCapabilityHook(fn func(capID, method, payloadJSON string) string)
+	InvokeCapability(capID, method, payloadJSON string) (string, error)
+	SetNativeFunctionHook(fn func(tabID TabID, nodeID NodeID, fnName, argJSON string) string)
+	InvokeNativeFunction(tabID TabID, nodeID NodeID, fnName, argJSON string) (string, error)
+
+	StartDevTools(opts DevToolsOptions) (DevToolsInfo, error)
+	StopDevTools()
 
 	OnCommit(fn func(RenderCommit)) (unsubscribe func())
 	OnNavigation(fn func(NavigationEvent)) (unsubscribe func())
@@ -70,6 +94,7 @@ type Host interface {
 	OnDialogRequest(fn func(DialogRequest)) (unsubscribe func())
 	OnInput(fn func(TabID, InputEvent)) (unsubscribe func())
 	OnDialogResponse(fn func(DialogResponse)) (unsubscribe func())
+	OnConsole(fn func(ConsoleEvent)) (unsubscribe func())
 }
 
 // Compile-time interface verification.
@@ -90,6 +115,7 @@ type mockTabMeta struct {
 	connectionState ConnectionState
 	rootURL         string
 	rootVML         string
+	sameDocURL      string
 }
 
 type listenerEntry[T any] struct {
@@ -118,6 +144,8 @@ type queuedHostEvent struct {
 	dialogReq  DialogRequest
 	inputEv    InputEvent
 	dialogResp DialogResponse
+	consoleEv  ConsoleEvent
+	hasConsole bool
 	diag       Diagnostic
 	hasDiag    bool
 }
@@ -162,6 +190,7 @@ type mockHostCore struct {
 	dialogReqListeners []listenerEntry[func(DialogRequest)]
 	inputListeners     []listenerEntry[func(TabID, InputEvent)]
 	dialogResListeners []listenerEntry[func(DialogResponse)]
+	consoleListeners   []listenerEntry[func(ConsoleEvent)]
 }
 
 // LocalVMLMockHost is a thread-safe VML 2.0 + VSS 1.0 Core host backed by the
@@ -493,7 +522,7 @@ func (h *LocalVMLMockHost) CreateTab(initialURL string) (TabID, error) {
 	core.mu.Lock()
 	core.tabs[id] = &mockTabMeta{
 		detached:        make(map[NodeID]*SubtreeNode),
-		connectionState: ConnectionState{Kind: ConnectionDisconnected},
+		connectionState: ConnectionState{Kind: ConnectionLaunch},
 	}
 	core.mu.Unlock()
 
@@ -550,6 +579,12 @@ func (h *LocalVMLMockHost) Navigate(tabID TabID, rawURL string) error {
 // LoadVML directly loads raw VML markup into tabID (pushing to history) without
 // going through route lookup.
 func (h *LocalVMLMockHost) LoadVML(tabID TabID, rawURL, vml string) error {
+	return h.LoadVMLWithHint(tabID, rawURL, vml, PresentationPush)
+}
+
+// LoadVMLWithHint directly loads raw VML markup into tabID with an explicit
+// PresentationHint (e.g. PresentationSheet, PresentationFullScreenCover, PresentationReplace).
+func (h *LocalVMLMockHost) LoadVMLWithHint(tabID TabID, rawURL, vml string, hint PresentationHint) error {
 	defer runtime.KeepAlive(h)
 	core := h.core
 	tab, err := core.lookupTab(tabID)
@@ -560,14 +595,76 @@ func (h *LocalVMLMockHost) LoadVML(tabID TabID, rawURL, vml string) error {
 		rawURL = "about:blank"
 	}
 
-	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: rawURL})
-	events, ok := core.runNavigationCallWithVML(tabID, tab, rawURL, vml, PresentationPush, func(ch craneHostPtr) {
-		craneHostLoadVMLEx(ch, tabID, rawURL, vml, wirePresentationPush)
+	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: rawURL, PresentationHint: hint})
+	events, ok := core.runNavigationCallWithVML(tabID, tab, rawURL, vml, hint, func(ch craneHostPtr) {
+		craneHostLoadVMLEx(ch, tabID, rawURL, vml, presentationHintToWire(hint))
 	})
 	if !ok {
 		return ErrTabNotFound
 	}
 	return core.dispatchNavigationEvents(tabID, tab, rawURL, events)
+}
+
+// SameDocumentReplace performs an in-place same-document URL/title replacement
+// without pushing a new history entry or resetting the DOM tree.
+func (h *LocalVMLMockHost) SameDocumentReplace(tabID TabID, rawURL, title string) error {
+	defer runtime.KeepAlive(h)
+	core := h.core
+	tab, err := core.lookupTab(tabID)
+	if err != nil {
+		return err
+	}
+	hist, ok := core.queryTabHistory(tabID)
+	if !ok {
+		return ErrTabNotFound
+	}
+	core.mu.Lock()
+	tab.sameDocURL = rawURL
+	core.mu.Unlock()
+	var titlePtr *string
+	if title != "" {
+		t := title
+		titlePtr = &t
+	}
+	wnav := wireNavigationEvent{
+		TabID:            tabID,
+		Kind:             2, // same_document_replace
+		URL:              rawURL,
+		Title:            titlePtr,
+		EntryIndex:       hist.CurrentIndex,
+		PresentationHint: wirePresentationReplace,
+	}
+	events, alive := core.withZigCall(func(ch craneHostPtr) {
+		craneHostEmitNavigation(ch, wnav)
+	})
+	if !alive {
+		return ErrTabNotFound
+	}
+	fired := false
+	for _, ev := range events {
+		if ev.kind == queuedEventNavigation {
+			fired = true
+			nav := ev.nav
+			nav.Kind = NavigationSameDocumentReplace
+			nav.PresentationHint = PresentationReplace
+			nav.CanGoBack = hist.CurrentIndex > 0
+			nav.CanGoForward = hist.CurrentIndex >= 0 && int(hist.CurrentIndex)+1 < len(hist.URLs)
+			core.emitNavigation(nav)
+		}
+	}
+	if !fired {
+		core.emitNavigation(NavigationEvent{
+			TabID:            tabID,
+			Kind:             NavigationSameDocumentReplace,
+			URL:              rawURL,
+			Title:            title,
+			PresentationHint: PresentationReplace,
+			EntryIndex:       int(hist.CurrentIndex),
+			CanGoBack:        hist.CurrentIndex > 0,
+			CanGoForward:     hist.CurrentIndex >= 0 && int(hist.CurrentIndex)+1 < len(hist.URLs),
+		})
+	}
+	return nil
 }
 
 // GoBack navigates tabID backward one entry in its history stack.
@@ -582,6 +679,15 @@ func (h *LocalVMLMockHost) GoForward(tabID TabID) error {
 	return h.traverseHistory(tabID, 1)
 }
 
+// GoHistory traverses tabID's history stack by an arbitrary signed delta.
+func (h *LocalVMLMockHost) GoHistory(tabID TabID, delta int) error {
+	defer runtime.KeepAlive(h)
+	if delta == 0 {
+		return h.Reload(tabID)
+	}
+	return h.traverseHistory(tabID, int64(delta))
+}
+
 func (h *LocalVMLMockHost) traverseHistory(tabID TabID, delta int64) error {
 	core := h.core
 	tab, err := core.lookupTab(tabID)
@@ -593,18 +699,17 @@ func (h *LocalVMLMockHost) traverseHistory(tabID TabID, delta int64) error {
 		return ErrTabNotFound
 	}
 
-	var targetURL string
+	targetIdx := int(hist.CurrentIndex) + int(delta)
 	if delta < 0 {
-		if hist.CurrentIndex <= 0 {
+		if hist.CurrentIndex <= 0 || targetIdx < 0 {
 			return ErrCannotGoBack
 		}
-		targetURL = hist.URLs[hist.CurrentIndex-1]
 	} else {
-		if hist.CurrentIndex < 0 || int(hist.CurrentIndex)+1 >= len(hist.URLs) {
+		if hist.CurrentIndex < 0 || targetIdx >= len(hist.URLs) {
 			return ErrCannotGoForward
 		}
-		targetURL = hist.URLs[hist.CurrentIndex+1]
 	}
+	targetURL := hist.URLs[targetIdx]
 
 	core.emitNavigation(NavigationEvent{TabID: tabID, Kind: NavigationStarted, URL: targetURL})
 	events, alive := core.runNavigationCallWithVML(tabID, tab, targetURL, "", PresentationReplace, func(ch craneHostPtr) {
@@ -614,6 +719,24 @@ func (h *LocalVMLMockHost) traverseHistory(tabID TabID, delta int64) error {
 		return ErrTabNotFound
 	}
 	return core.dispatchNavigationEvents(tabID, tab, targetURL, events)
+}
+
+// RequestResync requests a full state resynchronization for tabID from the host
+// (typically triggered after a commit sequence gap `FYRE-BRIDGE-001`).
+func (h *LocalVMLMockHost) RequestResync(tabID TabID) error {
+	defer runtime.KeepAlive(h)
+	core := h.core
+	if _, err := core.lookupTab(tabID); err != nil {
+		return err
+	}
+	events, alive := core.withZigCall(func(ch craneHostPtr) {
+		craneHostRequestResync(ch, tabID)
+	})
+	if !alive {
+		return ErrTabNotFound
+	}
+	core.dispatchReactiveCommits(events)
+	return nil
 }
 
 // Reload reloads the active history entry of tabID in place.
@@ -694,6 +817,16 @@ func (h *LocalVMLMockHost) PopToRoot(tabID TabID) error {
 // recomputes VSS styles when classes/attributes/structure/focus change, and
 // dispatches a single atomic RenderCommit to all registered commit listeners.
 func (h *LocalVMLMockHost) EmitOps(tabID TabID, ops []RenderOp) (RenderCommit, error) {
+	return h.emitOpsInternal(tabID, ops, false, 0)
+}
+
+// EmitOpsWithSequence applies ops with an explicit commit sequence number
+// (useful for testing commit sequence-gap detection and resync flows).
+func (h *LocalVMLMockHost) EmitOpsWithSequence(tabID TabID, ops []RenderOp, sequence uint64) (RenderCommit, error) {
+	return h.emitOpsInternal(tabID, ops, true, sequence)
+}
+
+func (h *LocalVMLMockHost) emitOpsInternal(tabID TabID, ops []RenderOp, hasSeq bool, explicitSeq uint64) (RenderCommit, error) {
 	defer runtime.KeepAlive(h)
 	core := h.core
 	tab, err := core.lookupTab(tabID)
@@ -729,7 +862,7 @@ func (h *LocalVMLMockHost) EmitOps(tabID TabID, ops []RenderOp) (RenderCommit, e
 			return
 		}
 		var st int32
-		raw, cStatus := craneHostEmitOps(ch, tabID, wireOps)
+		raw, cStatus := craneHostEmitOpsEx(ch, tabID, wireOps, hasSeq, explicitSeq)
 		st = int32(cStatus)
 		outWire, emitStatus = raw, int(st)
 	})
@@ -952,6 +1085,370 @@ func (h *LocalVMLMockHost) SetDialectCapabilities(caps *DialectCapabilities) err
 	return nil
 }
 
+// MARK: - v0.2.0 Manifest, Capabilities, Native Functions, DevTools & Maintenance
+
+// RegisterDialectManifest publishes the dialect's full element, modifier,
+// native function, and capability manifest via `crane_mock_host_register_dialect_manifest`.
+func (h *LocalVMLMockHost) RegisterDialectManifest(manifest DialectManifest) error {
+	defer runtime.KeepAlive(h)
+	if strings.TrimSpace(manifest.Dialect) == "" {
+		manifest.Dialect = Dialect
+	}
+	if strings.TrimSpace(manifest.ContentType) == "" {
+		manifest.ContentType = VMLMediaType
+	}
+	if strings.TrimSpace(manifest.VSSMediaType) == "" {
+		manifest.VSSMediaType = VSSMediaType
+	}
+	var st int
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return ErrHostShutdown
+	}
+	st = int(craneHostRegisterDialectManifest(h.core.cHost, manifest))
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		return fmt.Errorf("%w: crane_mock_host_register_dialect_manifest status=%d", ErrInvalidArgument, st)
+	}
+	return nil
+}
+
+// QueryDialectManifest queries the currently registered DialectManifest from `crane-mock`
+// via `CRANE_QUERY_DIALECT_MANIFEST` (14).
+func (h *LocalVMLMockHost) QueryDialectManifest() (DialectManifest, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return DialectManifest{}, ErrHostShutdown
+	}
+	raw, st := craneHostQuery(h.core.cHost, craneQueryDialectManifest, 0)
+	h.core.hostMu.RUnlock()
+	if st != 0 || len(raw) == 0 {
+		return DialectManifest{}, fmt.Errorf("fyrebridge: query dialect manifest failed (status=%d)", st)
+	}
+	return DecodeDialectManifest(raw)
+}
+
+// QueryDialectManifestJSON queries the registered DialectManifest and formats it
+// as JSON via `crane_wire_to_json(CRANE_WIRE_KIND_DIALECT_MANIFEST, ...)`.
+func (h *LocalVMLMockHost) QueryDialectManifestJSON() (string, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return "", ErrHostShutdown
+	}
+	raw, st := craneHostQuery(h.core.cHost, craneQueryDialectManifest, 0)
+	h.core.hostMu.RUnlock()
+	if st != 0 || len(raw) == 0 {
+		return "", fmt.Errorf("fyrebridge: query dialect manifest failed (status=%d)", st)
+	}
+	js, ok := WireToJSON(WireKindDialectManifest, raw)
+	if !ok {
+		return "", fmt.Errorf("fyrebridge: wire_to_json(DialectManifest) failed")
+	}
+	return js, nil
+}
+
+// RegisterCapabilityID registers a native capability identifier on the host.
+func (h *LocalVMLMockHost) RegisterCapabilityID(id string) error {
+	defer runtime.KeepAlive(h)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrInvalidArgument
+	}
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return ErrHostShutdown
+	}
+	craneHostRegisterCapabilityID(h.core.cHost, id)
+	h.core.hostMu.RUnlock()
+	return nil
+}
+
+// UnregisterCapabilityID unregisters a native capability identifier from the host.
+func (h *LocalVMLMockHost) UnregisterCapabilityID(id string) error {
+	defer runtime.KeepAlive(h)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrInvalidArgument
+	}
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return ErrHostShutdown
+	}
+	craneHostUnregisterCapabilityID(h.core.cHost, id)
+	h.core.hostMu.RUnlock()
+	return nil
+}
+
+// QueryCapabilityIDs returns the sorted list of capability IDs registered on the host.
+func (h *LocalVMLMockHost) QueryCapabilityIDs() ([]string, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return nil, ErrHostShutdown
+	}
+	raw, st := craneHostQuery(h.core.cHost, craneQueryCapabilityIDs, 0)
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		return nil, fmt.Errorf("fyrebridge: query capability IDs failed (status=%d)", st)
+	}
+	dec := newWireDecoder(raw)
+	ids := dec.strList()
+	return ids, dec.err
+}
+
+// SetCapabilityHook installs the JS->Native capability invocation handler via `cgo.Handle`.
+func (h *LocalVMLMockHost) SetCapabilityHook(fn func(capID, method, payloadJSON string) string) {
+	defer runtime.KeepAlive(h)
+	h.core.withHost(func(ch craneHostPtr) {
+		craneHostSetCapabilityHook(ch, fn)
+	})
+}
+
+// InvokeCapability dispatches a JS->Native capability call through `crane_mock_host_invoke_capability`.
+func (h *LocalVMLMockHost) InvokeCapability(capID, method, payloadJSON string) (string, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return "", ErrHostShutdown
+	}
+	res, st := craneHostInvokeCapability(h.core.cHost, capID, method, payloadJSON)
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		return "", fmt.Errorf("%w: capability=%q method=%q status=%d", ErrCapabilityFailed, capID, method, st)
+	}
+	return res, nil
+}
+
+// SetNativeFunctionHook installs the JS->Native element function invocation handler via `cgo.Handle`.
+func (h *LocalVMLMockHost) SetNativeFunctionHook(fn func(tabID TabID, nodeID NodeID, fnName, argJSON string) string) {
+	defer runtime.KeepAlive(h)
+	h.core.withHost(func(ch craneHostPtr) {
+		craneHostSetNativeFunctionHook(ch, fn)
+	})
+}
+
+// InvokeNativeFunction dispatches a JS->Native function call through `crane_mock_host_invoke_native_function`.
+func (h *LocalVMLMockHost) InvokeNativeFunction(tabID TabID, nodeID NodeID, fnName, argJSON string) (string, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return "", ErrHostShutdown
+	}
+	res, st := craneHostInvokeNativeFunction(h.core.cHost, tabID, nodeID, fnName, argJSON)
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		if st == 2 {
+			return "", ErrTabNotFound
+		}
+		return "", fmt.Errorf("%w: fn=%q status=%d", ErrNativeFunctionFailed, fnName, st)
+	}
+	return res, nil
+}
+
+// StartDevTools starts the host-side mock DevTools & MCP metadata registry.
+func (h *LocalVMLMockHost) StartDevTools(opts DevToolsOptions) (DevToolsInfo, error) {
+	defer runtime.KeepAlive(h)
+	if strings.TrimSpace(opts.Host) == "" {
+		opts.Host = "127.0.0.1"
+	}
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return DevToolsInfo{}, ErrHostShutdown
+	}
+	info, st := craneHostStartDevTools(h.core.cHost, opts)
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		return DevToolsInfo{}, fmt.Errorf("%w: status=%d", ErrDevToolsFailed, st)
+	}
+	return info, nil
+}
+
+// StopDevTools stops the host-side mock DevTools session.
+func (h *LocalVMLMockHost) StopDevTools() {
+	defer runtime.KeepAlive(h)
+	h.core.withHost(func(ch craneHostPtr) {
+		craneHostStopDevTools(ch)
+	})
+}
+
+// QueryDevToolsInfo queries the current DevToolsInfo via `CRANE_QUERY_DEVTOOLS_INFO` (15).
+func (h *LocalVMLMockHost) QueryDevToolsInfo() (DevToolsInfo, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return DevToolsInfo{}, ErrHostShutdown
+	}
+	raw, st := craneHostQuery(h.core.cHost, craneQueryDevToolsInfo, 0)
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		return DevToolsInfo{}, fmt.Errorf("%w: query status=%d", ErrDevToolsFailed, st)
+	}
+	return newWireDecoder(raw).readDevToolsInfo()
+}
+
+// SetPreferences propagates user accessibility/appearance preferences to the host.
+func (h *LocalVMLMockHost) SetPreferences(prefs UserPreferences) error {
+	defer runtime.KeepAlive(h)
+	core := h.core
+	events, alive := core.withZigCall(func(ch craneHostPtr) {
+		craneHostSetPreferences(ch, prefs)
+	})
+	if !alive {
+		return ErrHostShutdown
+	}
+	core.dispatchReactiveCommits(events)
+	return nil
+}
+
+// SetNetworkReachability reports live network reachability to the host.
+func (h *LocalVMLMockHost) SetNetworkReachability(state ReachabilityState) error {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return ErrHostShutdown
+	}
+	craneHostSetNetworkReachability(h.core.cHost, state)
+	h.core.hostMu.RUnlock()
+	return nil
+}
+
+// SetViewport informs the host of tabID's active viewport metrics.
+func (h *LocalVMLMockHost) SetViewport(tabID TabID, metrics ViewportMetrics) error {
+	defer runtime.KeepAlive(h)
+	if _, err := h.core.lookupTab(tabID); err != nil {
+		return err
+	}
+	events, alive := h.core.withZigCall(func(ch craneHostPtr) {
+		craneHostSetViewport(ch, tabID, metrics)
+	})
+	if !alive {
+		return ErrHostShutdown
+	}
+	h.core.dispatchReactiveCommits(events)
+	return nil
+}
+
+// SetVisibility informs the host whether tabID is currently visible.
+func (h *LocalVMLMockHost) SetVisibility(tabID TabID, visible bool) error {
+	defer runtime.KeepAlive(h)
+	if _, err := h.core.lookupTab(tabID); err != nil {
+		return err
+	}
+	h.core.withHost(func(ch craneHostPtr) {
+		craneHostSetVisibility(ch, tabID, visible)
+	})
+	return nil
+}
+
+// NotifyMemoryPressure notifies the host of OS/runtime memory pressure.
+func (h *LocalVMLMockHost) NotifyMemoryPressure(level MemoryPressureLevel) error {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return ErrHostShutdown
+	}
+	craneHostNotifyMemoryPressure(h.core.cHost, level)
+	h.core.hostMu.RUnlock()
+	return nil
+}
+
+// FlushStorage triggers persistent storage flushing on the host.
+func (h *LocalVMLMockHost) FlushStorage() error {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return ErrHostShutdown
+	}
+	craneHostFlushStorage(h.core.cHost)
+	h.core.hostMu.RUnlock()
+	return nil
+}
+
+// EmitConsole emits a `CRANE_EVENT_CONSOLE` message through the host.
+func (h *LocalVMLMockHost) EmitConsole(level ConsoleLevel, message string) {
+	defer runtime.KeepAlive(h)
+	events, alive := h.core.withZigCall(func(ch craneHostPtr) {
+		craneHostEmitConsole(ch, level, message)
+	})
+	if !alive {
+		return
+	}
+	for _, ev := range events {
+		if ev.kind == queuedEventConsole && ev.hasConsole {
+			h.core.emitConsole(ev.consoleEv)
+		}
+	}
+}
+
+// HostSummary captures introspection counters from `CRANE_QUERY_SUMMARY`.
+type HostSummary struct {
+	IsStarted          bool
+	IsShutdown         bool
+	IsOffline          bool
+	OpenTabs           int
+	RecordedInputs     int
+	RecordedNavs       int
+	RecordedDialogs    int
+	RecordedProfiles   int
+	RecordedReach      int
+	RecordedPrefs      int
+	RecordedMemory     int
+	CapabilityIDsCount int
+	LayoutUpdateCount  uint64
+	FlushStorageCount  uint64
+	ResyncRequestCount uint64
+}
+
+// QuerySummary queries live host telemetry via `CRANE_QUERY_SUMMARY` (1).
+func (h *LocalVMLMockHost) QuerySummary() (HostSummary, error) {
+	defer runtime.KeepAlive(h)
+	h.core.hostMu.RLock()
+	if h.core.cHost == nil {
+		h.core.hostMu.RUnlock()
+		return HostSummary{}, ErrHostShutdown
+	}
+	raw, st := craneHostQuery(h.core.cHost, craneQuerySummary, 0)
+	h.core.hostMu.RUnlock()
+	if st != 0 {
+		return HostSummary{}, fmt.Errorf("fyrebridge: query summary failed (status=%d)", st)
+	}
+	d := newWireDecoder(raw)
+	d.checkMagic()
+	s := HostSummary{
+		IsStarted:          d.bool(),
+		IsShutdown:         d.bool(),
+		IsOffline:          d.bool(),
+		OpenTabs:           int(d.u32()),
+		RecordedInputs:     int(d.u32()),
+		RecordedNavs:       int(d.u32()),
+		RecordedDialogs:    int(d.u32()),
+		RecordedProfiles:   int(d.u32()),
+		RecordedReach:      int(d.u32()),
+		RecordedPrefs:      int(d.u32()),
+		RecordedMemory:     int(d.u32()),
+		CapabilityIDsCount: int(d.u32()),
+		LayoutUpdateCount:  d.u64(),
+		FlushStorageCount:  d.u64(),
+		ResyncRequestCount: d.u64(),
+	}
+	return s, d.err
+}
+
 // MARK: - Snapshots & Inspection Helpers
 
 // NodeSnapshot returns an independent deep copy of tabID's live DOM tree.
@@ -965,6 +1462,13 @@ func (h *LocalVMLMockHost) NodeSnapshot(tabID TabID) *SubtreeNode {
 // CurrentURL returns the current URL loaded in tabID.
 func (h *LocalVMLMockHost) CurrentURL(tabID TabID) string {
 	defer runtime.KeepAlive(h)
+	h.core.mu.RLock()
+	if tab, ok := h.core.tabs[tabID]; ok && tab.sameDocURL != "" {
+		u := tab.sameDocURL
+		h.core.mu.RUnlock()
+		return u
+	}
+	h.core.mu.RUnlock()
 	hist, ok := h.core.queryTabHistory(tabID)
 	if !ok || hist.CurrentIndex < 0 || int(hist.CurrentIndex) >= len(hist.URLs) {
 		return ""
@@ -1092,6 +1596,12 @@ func (h *LocalVMLMockHost) OnInput(fn func(TabID, InputEvent)) func() {
 func (h *LocalVMLMockHost) OnDialogResponse(fn func(DialogResponse)) func() {
 	defer runtime.KeepAlive(h)
 	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.dialogResListeners, fn)
+}
+
+// OnConsole registers a listener invoked when `CRANE_EVENT_CONSOLE` fires.
+func (h *LocalVMLMockHost) OnConsole(fn func(ConsoleEvent)) func() {
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.consoleListeners, fn)
 }
 
 // MARK: - Core Locking, Callbacks & Dispatch
@@ -1252,12 +1762,28 @@ func (c *mockHostCore) onCraneEvent(kind uint32, tabID TabID, payload []byte) {
 			c.appendEvent(queuedHostEvent{kind: queuedEventDialogRequest, tabID: wd.TabID, dialogReq: dialogRequestFromWire(wd)})
 		}
 	case craneEventConsole:
-		if wc, err := newWireDecoder(payload).readConsoleEvent(); err == nil && (wc.Level == wireConsoleWarning || wc.Level == wireConsoleError) {
-			sev := uint8(0)
-			if wc.Level == wireConsoleError {
-				sev = 1
+		if wc, err := newWireDecoder(payload).readConsoleEvent(); err == nil {
+			cev := ConsoleEvent{Level: ConsoleLevel(wc.Level), Message: wc.Message}
+			var diag Diagnostic
+			hasDiag := false
+			if wc.Level == wireConsoleWarning || wc.Level == wireConsoleError {
+				sev := uint8(0)
+				if wc.Level == wireConsoleError {
+					sev = 1
+				}
+				diag = classifySingleVSSDiagnostic(sev, wc.Message)
+				if diag.Code == "VSS_DIAGNOSTIC" {
+					diag.Code = DiagConsole
+				}
+				hasDiag = true
 			}
-			c.appendEvent(queuedHostEvent{kind: queuedEventConsole, diag: classifySingleVSSDiagnostic(sev, wc.Message), hasDiag: true})
+			c.appendEvent(queuedHostEvent{
+				kind:       queuedEventConsole,
+				consoleEv:  cev,
+				hasConsole: true,
+				diag:       diag,
+				hasDiag:    hasDiag,
+			})
 		}
 	}
 }
@@ -1503,6 +2029,9 @@ func (c *mockHostCore) dispatchNavigationEvents(tabID TabID, tab *mockTabMeta, r
 		return navErr
 	}
 	if committed {
+		c.mu.Lock()
+		tab.sameDocURL = ""
+		c.mu.Unlock()
 		c.setConnectionState(tabID, tab, ConnectionState{Kind: ConnectionConnected, URL: committedURL})
 	}
 	return nil
@@ -1590,6 +2119,12 @@ func (c *mockHostCore) emitInput(tabID TabID, ev InputEvent) {
 func (c *mockHostCore) emitDialogResponse(resp DialogResponse) {
 	for _, l := range snapshotListeners(&c.mu, c.dialogResListeners) {
 		l.fn(resp)
+	}
+}
+
+func (c *mockHostCore) emitConsole(ev ConsoleEvent) {
+	for _, l := range snapshotListeners(&c.mu, c.consoleListeners) {
+		l.fn(ev)
 	}
 }
 
@@ -1851,6 +2386,23 @@ func (c *mockHostCore) translateGoOpsToWireLocked(
 				indices[i] = uint32(idx)
 			}
 			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetInternedStyles, NodeID: o.NodeID, StyleIndices: indices})
+
+		case ScrollToOp:
+			wireOps = append(wireOps, wireRenderOp{
+				Tag:      wireOpScrollTo,
+				NodeID:   o.NodeID,
+				ScrollX:  o.X,
+				ScrollY:  o.Y,
+				Animated: o.Animated,
+			})
+
+		case ScrollIntoViewOp:
+			wireOps = append(wireOps, wireRenderOp{
+				Tag:          wireOpScrollIntoView,
+				NodeID:       o.NodeID,
+				ScrollAnchor: uint8(o.Anchor),
+				Animated:     o.Animated,
+			})
 		}
 	}
 	return wireOps, passthrough
@@ -2038,6 +2590,19 @@ func renderCommitFromWire(wc wireRenderCommit) RenderCommit {
 				}
 				ops = append(ops, SetInternedStylesOp{NodeID: wop.NodeID, Indices: indices})
 			}
+		case wireOpScrollTo:
+			ops = append(ops, ScrollToOp{
+				NodeID:   wop.NodeID,
+				X:        wop.ScrollX,
+				Y:        wop.ScrollY,
+				Animated: wop.Animated,
+			})
+		case wireOpScrollIntoView:
+			ops = append(ops, ScrollIntoViewOp{
+				NodeID:   wop.NodeID,
+				Anchor:   ScrollAnchor(wop.ScrollAnchor),
+				Animated: wop.Animated,
+			})
 		}
 	}
 	return RenderCommit{TabID: wc.TabID, Revision: wc.Sequence, Ops: ops, StyleTable: styleTable}
@@ -2111,13 +2676,32 @@ func eventsHaveFailure(events []queuedHostEvent) bool {
 	return false
 }
 
+func presentationHintToWire(h PresentationHint) uint8 {
+	switch h {
+	case PresentationReplace:
+		return wirePresentationReplace
+	case PresentationModal, PresentationSheet:
+		return wirePresentationSheet
+	case PresentationFullScreenCover:
+		return wirePresentationFullScreenCover
+	case PresentationPopToRoot:
+		return wirePresentationPopToRoot
+	default:
+		return wirePresentationPush
+	}
+}
+
 func navigationEventFromWire(w wireNavigationEvent) NavigationEvent {
 	kind := NavigationCommitted
 	switch w.Kind {
 	case 0:
-		kind = NavigationStarted
+		kind = NavigationCommitted
+	case 1:
+		kind = NavigationSameDocumentPush
+	case 2:
+		kind = NavigationSameDocumentReplace
 	case 3:
-		kind = NavigationFailed
+		kind = NavigationSameDocumentTraverse
 	}
 	title := ""
 	if w.Title != nil {
@@ -2127,8 +2711,10 @@ func navigationEventFromWire(w wireNavigationEvent) NavigationEvent {
 	switch w.PresentationHint {
 	case wirePresentationReplace:
 		hint = PresentationReplace
-	case wirePresentationSheet, wirePresentationFullScreenCover:
-		hint = PresentationModal
+	case wirePresentationSheet:
+		hint = PresentationSheet
+	case wirePresentationFullScreenCover:
+		hint = PresentationFullScreenCover
 	case wirePresentationPopToRoot:
 		hint = PresentationPopToRoot
 	}

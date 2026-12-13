@@ -379,7 +379,7 @@ func enrichBubbleTeaNode(n *SubtreeNode) {
 	attrs := n.Attributes
 	if n.ControlState == nil {
 		switch n.Tag {
-		case "TextArea", "Input", "SearchInput":
+		case "TextArea", "Input", "SearchInput", "SearchBar":
 			val := attrs["value"]
 			if val == "" {
 				val = attrs["text"]
@@ -387,7 +387,7 @@ func enrichBubbleTeaNode(n *SubtreeNode) {
 			cs := TextControlState(val)
 			n.ControlState = &cs
 
-		case "Radio":
+		case "Radio", "Switch":
 			checked := false
 			if v, ok := attrs["checked"]; ok {
 				checked = parseBoolAttr(v)
@@ -399,7 +399,7 @@ func enrichBubbleTeaNode(n *SubtreeNode) {
 			cs := BoolControlState(checked)
 			n.ControlState = &cs
 
-		case "Progress", "NumberInput":
+		case "Progress", "LineGauge", "NumberInput":
 			var minPtr, maxPtr, stepPtr *float64
 			if v, ok := parseFiniteFloat(attrs["min"]); ok {
 				minPtr = &v
