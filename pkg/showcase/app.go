@@ -55,6 +55,9 @@ type AppModel struct {
 	inspectorTab         int // 0=VML, 1=bubbletea.vss, 2=tokens.vss
 	inspectorOff         int
 	inspectorCopiedUntil int
+	hapticFlashUntil     int
+	hapticFlashStyle     string
+	termOut              *fyrebubbletea.TerminalCommandQueue
 	lastRender           fyrebubbletea.RenderResult
 
 	// Exact cell-space layout geometry populated on every render for mouse hit testing.
@@ -90,6 +93,15 @@ func NewAppModel(ctrl *ShowcaseController, initialRoute string, cols, rows int) 
 	if _, found := FindRoute(initialRoute); found >= 0 {
 		idx = found
 	}
+	termOut := fyrebubbletea.NewTerminalCommandQueue()
+	if ctrl != nil && ctrl.Engine != nil {
+		if hap := ctrl.Engine.Haptics(); hap != nil && !hap.HasWriter() {
+			hap.SetWriter(termOut)
+		}
+		if notif := ctrl.Engine.Notifications(); notif != nil && !notif.HasWriter() {
+			notif.SetWriter(termOut)
+		}
+	}
 	return &AppModel{
 		Controller:  ctrl,
 		routes:      routes,
@@ -97,15 +109,49 @@ func NewAppModel(ctrl *ShowcaseController, initialRoute string, cols, rows int) 
 		pane:        paneSidebar,
 		width:       cols,
 		height:      rows,
+		termOut:     termOut,
 	}
 }
 
-// Init starts the animation tick loop and queries terminal background color (OSC-11).
+// Init starts the animation tick loop, queries terminal background color (OSC-11),
+// and arms the background AsyncImage wake-up listener.
 func (m *AppModel) Init() tea.Cmd {
-	return tea.Batch(tickCmd(), tea.RequestBackgroundColor)
+	cmds := []tea.Cmd{tickCmd(), tea.RequestBackgroundColor}
+	if m.Controller != nil && m.Controller.Engine != nil {
+		if imgCmd := m.Controller.Engine.WaitImageLoadedCmd(); imgCmd != nil {
+			cmds = append(cmds, imgCmd)
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
-// Update handles Bubble Tea v2 terminal resize, env queries, ticks, paste, keyboard, and mouse input.
+func (m *AppModel) syncHapticFlash() {
+	if m.Controller == nil || m.Controller.Engine == nil {
+		return
+	}
+	if hap := m.Controller.Engine.Haptics(); hap != nil && hap.ConsumeVisualFlash() {
+		m.hapticFlashUntil = m.tick + 4
+		m.hapticFlashStyle = hap.LastStyle()
+	}
+}
+
+func (m *AppModel) withTermOut(cmd tea.Cmd) tea.Cmd {
+	m.syncHapticFlash()
+	var rawCmd tea.Cmd
+	if m.termOut != nil {
+		rawCmd = m.termOut.DrainCmd()
+	}
+	if cmd == nil {
+		return rawCmd
+	}
+	if rawCmd == nil {
+		return cmd
+	}
+	return tea.Batch(cmd, rawCmd)
+}
+
+// Update handles Bubble Tea v2 terminal resize, env queries, ticks, async images,
+// paste, keyboard, and mouse input.
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -116,7 +162,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.height = msg.Height
 		}
 		m.syncViewportProfile()
-		return m, nil
+		return m, m.withTermOut(nil)
 
 	case tea.BackgroundColorMsg, tea.ColorProfileMsg, tea.KeyboardEnhancementsMsg:
 		if m.Controller != nil && m.Controller.Engine != nil {
@@ -125,28 +171,40 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				_ = m.Controller.Engine.SyncClientProfile(next)
 			}
 		}
-		return m, nil
+		return m, m.withTermOut(nil)
+
+	case fyrebubbletea.ImageLoadedMsg:
+		var nextCmd tea.Cmd
+		if m.Controller != nil && m.Controller.Engine != nil {
+			nextCmd = m.Controller.Engine.WaitImageLoadedCmd()
+		}
+		return m, m.withTermOut(nextCmd)
 
 	case tickMsg:
 		m.tick++
-		return m, tickCmd()
+		return m, m.withTermOut(tickCmd())
 
 	case tea.KeyPressMsg:
-		return m.handleKeyPress(msg)
+		mod, cmd := m.handleKeyPress(msg)
+		return mod, m.withTermOut(cmd)
 
 	case tea.PasteMsg:
-		return m.handlePaste(msg)
+		mod, cmd := m.handlePaste(msg)
+		return mod, m.withTermOut(cmd)
 
 	case tea.MouseClickMsg:
-		return m.handleMouseClick(msg)
+		mod, cmd := m.handleMouseClick(msg)
+		return mod, m.withTermOut(cmd)
 
 	case tea.MouseMotionMsg:
-		return m.handleMouseMotion(msg)
+		mod, cmd := m.handleMouseMotion(msg)
+		return mod, m.withTermOut(cmd)
 
 	case tea.MouseWheelMsg:
-		return m.handleMouseWheel(msg)
+		mod, cmd := m.handleMouseWheel(msg)
+		return mod, m.withTermOut(cmd)
 	}
-	return m, nil
+	return m, m.withTermOut(nil)
 }
 
 func (m *AppModel) syncViewportProfile() {
@@ -175,16 +233,52 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	sess := m.Controller.Session
 	eng := m.Controller.Engine
 
-	// 1. Active Modal Dialog captures all keys.
+	// 0. Active TUI File Picker modal (`fyre.filePicker`) captures all keys.
+	if eng != nil {
+		if fp := eng.FilePicker(); fp != nil && fp.IsOpen() {
+			switch keyStr {
+			case "up", "k":
+				fp.MoveCursor(-1)
+			case "down", "j":
+				fp.MoveCursor(+1)
+			case "backspace", "left", "h":
+				_ = fp.ParentDir()
+			case "enter", "right", "l", "space":
+				_, _, _ = fp.ActivateCursor()
+			case "esc":
+				fp.Close()
+			}
+			return m, nil
+		}
+	}
+
+	// 1. Active Modal Dialog captures all keys (supports Tab/Left/Right button selection).
 	if sess != nil {
 		if dlg := sess.ActiveDialog(); dlg != nil {
 			switch keyStr {
+			case "tab", "shift+tab":
+				if dlg.Kind != fyrebridge.DialogAlert {
+					sess.SetDialogSelectedButton(1 - sess.DialogSelectedButton())
+				}
+			case "left":
+				if dlg.Kind != fyrebridge.DialogAlert {
+					sess.SetDialogSelectedButton(0)
+				}
+			case "right":
+				if dlg.Kind != fyrebridge.DialogAlert {
+					sess.SetDialogSelectedButton(1)
+				}
 			case "enter":
-				_ = eng.RespondDialog(sess.ID, true, sess.DialogPromptValue())
+				if dlg.Kind != fyrebridge.DialogAlert && sess.DialogSelectedButton() == 1 {
+					_ = eng.RespondDialog(sess.ID, false, "")
+				} else {
+					_ = eng.RespondDialog(sess.ID, true, sess.DialogPromptValue())
+				}
 			case "esc":
 				_ = eng.RespondDialog(sess.ID, false, "")
 			case "backspace":
 				if dlg.Kind == fyrebridge.DialogPrompt {
+					sess.SetDialogSelectedButton(0)
 					runes := []rune(sess.DialogPromptValue())
 					if len(runes) > 0 {
 						sess.SetDialogPromptValue(string(runes[:len(runes)-1]))
@@ -192,10 +286,12 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 			case "space":
 				if dlg.Kind == fyrebridge.DialogPrompt {
+					sess.SetDialogSelectedButton(0)
 					sess.SetDialogPromptValue(sess.DialogPromptValue() + " ")
 				}
 			default:
 				if dlg.Kind == fyrebridge.DialogPrompt && key.Text != "" {
+					sess.SetDialogSelectedButton(0)
 					sess.SetDialogPromptValue(sess.DialogPromptValue() + key.Text)
 				}
 			}
@@ -221,7 +317,7 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.inspectorTab = 2
 			m.inspectorOff = 0
 		case "c":
-			m.copyInspectorSource()
+			return m, m.copyInspectorSource()
 		case "left", "h":
 			m.inspectorTab = (m.inspectorTab + 2) % 3
 			m.inspectorOff = 0
@@ -245,8 +341,9 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// 3. Focused TextInput inside canvas accepts typing directly.
+	// 3. Focused TextInput / TextField / TextArea / SearchBar inside canvas accepts typing & cursor navigation.
 	if sess != nil && m.pane == paneCanvas && eng.IsFocusedTextInput(sess.ID) {
+		isArea := eng.IsFocusedTextArea(sess.ID)
 		switch keyStr {
 		case "esc":
 			m.pane = paneSidebar
@@ -258,10 +355,39 @@ func (m *AppModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			eng.FocusPrev(sess.ID)
 			return m, nil
 		case "enter":
-			eng.FocusNext(sess.ID)
+			if isArea {
+				_, _ = eng.EditFocusedText(sess.ID, "newline", "")
+			} else {
+				eng.FocusNext(sess.ID)
+			}
+			return m, nil
+		case "left":
+			_, _ = eng.EditFocusedText(sess.ID, "left", "")
+			return m, nil
+		case "right":
+			_, _ = eng.EditFocusedText(sess.ID, "right", "")
+			return m, nil
+		case "up":
+			if isArea {
+				_, _ = eng.EditFocusedText(sess.ID, "up", "")
+				return m, nil
+			}
+		case "down":
+			if isArea {
+				_, _ = eng.EditFocusedText(sess.ID, "down", "")
+				return m, nil
+			}
+		case "home", "ctrl+a":
+			_, _ = eng.EditFocusedText(sess.ID, "home", "")
+			return m, nil
+		case "end", "ctrl+e":
+			_, _ = eng.EditFocusedText(sess.ID, "end", "")
 			return m, nil
 		case "backspace":
 			_, _ = eng.EditFocusedText(sess.ID, "backspace", "")
+			return m, nil
+		case "delete", "ctrl+d":
+			_, _ = eng.EditFocusedText(sess.ID, "delete", "")
 			return m, nil
 		case "ctrl+u":
 			_, _ = eng.EditFocusedText(sess.ID, "clear", "")
@@ -384,8 +510,7 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 			}
 		}
 		if m.inspectorCopyRect.contains(mx, my) {
-			m.copyInspectorSource()
-			return m, nil
+			return m, m.copyInspectorSource()
 		}
 		if m.inspectorCloseRect.contains(mx, my) || !m.inspectorRect.contains(mx, my) {
 			m.inspectorOpen = false
@@ -396,6 +521,20 @@ func (m *AppModel) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 
 	sess := m.Controller.Session
 	eng := m.Controller.Engine
+
+	// 1b. Active TUI File Picker captures clicks while open.
+	if eng != nil {
+		if fp := eng.FilePicker(); fp != nil && fp.IsOpen() {
+			if sess != nil {
+				cx := mx - m.canvasOriginX
+				cy := my - m.canvasOriginY
+				if hit, ok := m.lastRender.HitTest(cx, cy); ok {
+					_ = eng.ClickHit(sess.ID, hit, cx-hit.X)
+				}
+			}
+			return m, nil
+		}
+	}
 
 	// 2. Active Native Dialog captures clicks (forward canvas-relative coords to HitTest).
 	if sess != nil && sess.ActiveDialog() != nil {
@@ -515,19 +654,29 @@ func (m *AppModel) activeInspectorSource() string {
 	}
 }
 
-func (m *AppModel) copyInspectorSource() {
+func (m *AppModel) copyInspectorSource() tea.Cmd {
 	if m.Controller == nil || m.Controller.Engine == nil {
-		return
+		return nil
 	}
 	src := m.activeInspectorSource()
+	if src == "" {
+		return nil
+	}
 	payload, err := json.Marshal(struct {
 		Text string `json:"text"`
 	}{Text: src})
 	if err != nil {
-		return
+		return nil
 	}
-	_, _ = m.Controller.Engine.InvokeCapability("clipboard", "write", string(payload))
+	if _, err := m.Controller.Engine.InvokeCapability("clipboard", "write", string(payload)); err != nil {
+		return nil
+	}
+	cmd := tea.SetClipboard(src)
+	if cmd == nil {
+		return nil
+	}
 	m.inspectorCopiedUntil = m.tick + 15
+	return cmd
 }
 
 func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
@@ -563,6 +712,12 @@ func (m *AppModel) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) 
 	}
 
 	sess := m.Controller.Session
+	if m.Controller.Engine != nil {
+		if fp := m.Controller.Engine.FilePicker(); fp != nil && fp.IsOpen() {
+			fp.MoveCursor(dir)
+			return m, nil
+		}
+	}
 	if sess != nil && sess.ActiveDialog() != nil {
 		return m, nil
 	}
@@ -602,6 +757,7 @@ func (m *AppModel) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeAllMotion
+	v.KeyboardEnhancements.ReportEventTypes = true
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.routes) {
 		v.WindowTitle = "Fyre Bubble Tea — " + m.routes[m.selectedIdx].Title
 	}
@@ -622,11 +778,11 @@ func (m *AppModel) RenderHeadless(cols, rows int, stripANSI bool) string {
 // RenderViewString builds the complete TUI frame (sidebar or compact bar, header,
 // VML canvas, footer, and optional Source Inspector overlay) cleanly bounded to width x height.
 func (m *AppModel) RenderViewString(width, height int) string {
-	if width < 36 {
-		width = 36
+	if width < 1 {
+		width = 1
 	}
-	if height < 12 {
-		height = 12
+	if height < 1 {
+		height = 1
 	}
 
 	profile := m.Controller.Engine.Profile()
@@ -654,8 +810,8 @@ func (m *AppModel) RenderViewString(width, height int) string {
 	m.inspectorCloseRect = uiRect{}
 	m.footerRect = uiRect{}
 
-	// Compact responsive mode when terminal width < 90 cols (including < 85).
-	useSidebar := width >= 90
+	// Compact responsive mode when terminal width < 90 cols (including < 85) or height < 12.
+	useSidebar := width >= 90 && height >= 12
 	const footerH = 1
 
 	var body string
@@ -665,10 +821,7 @@ func (m *AppModel) RenderViewString(width, height int) string {
 		if mainW < 40 {
 			mainW = 40
 		}
-		bodyH := height - footerH
-		if bodyH < 8 {
-			bodyH = 8
-		}
+		bodyH := max(1, height-footerH)
 
 		sidebar := m.renderSidebar(sidebarW, bodyH, pal)
 		rightColX := m.sidebarRect.W + 1
@@ -676,14 +829,11 @@ func (m *AppModel) RenderViewString(width, height int) string {
 		header := m.renderHeader(mainW, rightColX, route, profile, pal)
 		headerH := lipgloss.Height(header)
 		canvasH := bodyH - headerH - 1
-		if canvasH < 4 {
-			canvasH = 4
+		if canvasH < 1 {
+			canvasH = max(1, bodyH-headerH)
 		}
 
-		canvasInnerW := mainW - 2
-		if canvasInnerW < 20 {
-			canvasInnerW = 20
-		}
+		canvasInnerW := max(1, mainW-2)
 		m.lastRender = fyrebubbletea.RenderSession(m.Controller.Engine, sess, canvasInnerW, canvasH, m.tick)
 		canvas := m.renderCanvasPane(m.lastRender, mainW, canvasH, pal)
 		cw, ch := lipgloss.Size(canvas)
@@ -696,19 +846,20 @@ func (m *AppModel) RenderViewString(width, height int) string {
 	} else {
 		topBar := m.renderCompactTopBar(width, route, profile, pal)
 		topH := lipgloss.Height(topBar)
-		canvasH := height - topH - footerH - 1
-		if canvasH < 4 {
-			canvasH = 4
+		canvasH := height - topH - footerH
+		if canvasH < 1 {
+			canvasH = 1
 		}
-		canvasInnerW := width - 2
-		if canvasInnerW < 20 {
-			canvasInnerW = 20
+		padX := 1
+		if width < 24 {
+			padX = 0
 		}
+		canvasInnerW := max(1, width-padX*2)
 		m.lastRender = fyrebubbletea.RenderSession(m.Controller.Engine, sess, canvasInnerW, canvasH, m.tick)
-		canvas := m.renderCanvasPane(m.lastRender, width, canvasH, pal)
+		canvas := m.renderCanvasPaneWithPad(m.lastRender, width, canvasH, padX, pal)
 		cw, ch := lipgloss.Size(canvas)
 		m.canvasRect = uiRect{X: 0, Y: topH, W: cw, H: ch}
-		m.canvasOriginX = 1
+		m.canvasOriginX = padX
 		m.canvasOriginY = topH
 
 		body = lipgloss.JoinVertical(lipgloss.Left, topBar, canvas)
@@ -744,10 +895,25 @@ func (m *AppModel) RenderViewString(width, height int) string {
 			lipgloss.NewLayer(frame).X(0).Y(0).Z(0),
 			lipgloss.NewLayer(insp).X(x).Y(y).Z(20),
 		)
-		return comp.Render()
+		frame = comp.Render()
 	}
 
-	return frame
+	return clampFrameToBounds(frame, width, height)
+}
+
+func clampFrameToBounds(frame string, maxW, maxH int) string {
+	lines := strings.Split(frame, "\n")
+	if maxH > 0 && len(lines) > maxH {
+		lines = lines[:maxH]
+	}
+	if maxW > 0 {
+		for i, ln := range lines {
+			if lipgloss.Width(ln) > maxW {
+				lines[i] = ansi.Truncate(ln, maxW, "")
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m *AppModel) activeRoute() ShowcaseRoute {
@@ -994,32 +1160,75 @@ func (m *AppModel) renderCompactTopBar(width int, route ShowcaseRoute, p fyrebri
 		nodes = sess.Store.NodeCount()
 		diags = sess.Store.DiagnosticCount()
 	}
+
+	padX := 1
+	if width < 32 {
+		padX = 0
+	}
+	originX := 1 + padX
+	innerW := max(6, width-2-padX*2)
+
 	prevArr, nextArr := "◀", "▶"
 	if !pal.unicode {
 		prevArr, nextArr = "<", ">"
 	}
 	midText := fmt.Sprintf(" [%02d/%02d] %s ", m.selectedIdx+1, len(m.routes), route.ShortTitle)
+	if lipgloss.Width(prevArr+midText+nextArr) > innerW {
+		midText = fmt.Sprintf(" %02d/%02d ", m.selectedIdx+1, len(m.routes))
+		if lipgloss.Width(prevArr+midText+nextArr) > innerW {
+			midText = " "
+		}
+	}
 	left := pal.fgStyle(pal.accent).Bold(true).Render(prevArr + midText + nextArr)
-	right := pal.fgStyle(pal.muted).Render(fmt.Sprintf("%s · N:%d D:%d · %s", route.Path, nodes, diags, p.ColorScheme))
-	innerW := width - 4
+
+	inspBtn := pal.fgStyle(pal.accent).Bold(true).Render(" [i]")
+	inspW := lipgloss.Width(inspBtn)
+
+	statsText := fmt.Sprintf("%s · N:%d D:%d · %s", route.Path, nodes, diags, p.ColorScheme)
+	if lipgloss.Width(statsText)+inspW > innerW {
+		statsText = fmt.Sprintf("%s · D:%d", route.Path, diags)
+	}
+	if lipgloss.Width(statsText)+inspW > innerW {
+		avail := max(0, innerW-inspW)
+		if avail == 0 {
+			statsText = ""
+		} else {
+			statsText = ansi.Truncate(route.Path, avail, "")
+		}
+	}
+	right := pal.fgStyle(pal.muted).Render(statsText) + inspBtn
+
 	lw, rw := lipgloss.Width(left), lipgloss.Width(right)
-	content := left
-	if lw+rw+2 <= innerW {
-		content = left + strings.Repeat(" ", innerW-lw-rw) + right
+	var content string
+	if lw+rw+1 <= innerW {
+		gap := innerW - lw - rw
+		content = left + strings.Repeat(" ", gap) + right
+		m.headerInspectorRect = uiRect{
+			X: originX + lw + gap + (rw - inspW),
+			Y: 1,
+			W: inspW,
+			H: 1,
+		}
 	} else {
 		content = lipgloss.JoinVertical(lipgloss.Left, left, right)
+		m.headerInspectorRect = uiRect{
+			X: originX + max(0, rw-inspW),
+			Y: 1 + lipgloss.Height(left),
+			W: inspW,
+			H: 1,
+		}
 	}
 
 	prevW := lipgloss.Width(prevArr)
 	midW := lipgloss.Width(midText)
 	nextW := lipgloss.Width(nextArr)
-	m.compactPrevRect = uiRect{X: 1, Y: 1, W: prevW + 2, H: 1}
-	nextX := 2 + prevW + midW
-	m.compactNextRect = uiRect{X: nextX - 1, Y: 1, W: nextW + 2, H: 1}
+	m.compactPrevRect = uiRect{X: max(0, originX-1), Y: 1, W: prevW + 2, H: 1}
+	nextX := originX + prevW + midW
+	m.compactNextRect = uiRect{X: max(0, nextX-1), Y: 1, W: nextW + 2, H: 1}
 
 	box := lipgloss.NewStyle().
 		Border(pal.borderStyle()).
-		Padding(0, 1).
+		Padding(0, padX).
 		Width(width)
 	if !pal.mono {
 		box = box.BorderForeground(lipgloss.Color(pal.accent))
@@ -1028,31 +1237,60 @@ func (m *AppModel) renderCompactTopBar(width int, route ShowcaseRoute, p fyrebri
 }
 
 func (m *AppModel) renderCanvasPane(res fyrebubbletea.RenderResult, width, height int, pal uiShellPalette) string {
+	return m.renderCanvasPaneWithPad(res, width, height, 1, pal)
+}
+
+func (m *AppModel) renderCanvasPaneWithPad(res fyrebubbletea.RenderResult, width, height, padX int, pal uiShellPalette) string {
 	lines := strings.Split(res.Content, "\n")
 	if len(lines) > height {
 		lines = lines[:height]
 	}
 	m.hasScrollIndicator = false
-	hasOverlay := res.HasDialog || res.HasModal || res.ActiveLifecycleTier != 0
+	hasOverlay := res.HasDialog || res.HasModal || res.HasFilePicker || res.ActiveLifecycleTier != 0
 	remaining := res.TotalLines - (res.ScrollOffset + height)
 	if !hasOverlay && remaining > 0 && len(lines) >= height && height > 0 {
-		ind := pal.fgStyle(pal.muted).Faint(true).Render(fmt.Sprintf("↓ %d more lines (wheel / PgDn / ↓ to scroll)", remaining))
+		indText := fmt.Sprintf("↓ %d more lines (wheel / PgDn / ↓ to scroll)", remaining)
+		innerW := max(4, width-padX*2)
+		if lipgloss.Width(indText) > innerW {
+			indText = ansi.Truncate(fmt.Sprintf("↓ %d more", remaining), innerW, "")
+		}
+		ind := pal.fgStyle(pal.muted).Faint(true).Render(indText)
 		lines[height-1] = ind
 		m.hasScrollIndicator = true
 	}
 
 	paneStyle := lipgloss.NewStyle().
-		Padding(0, 1).
+		Padding(0, padX).
 		Width(width).
 		Height(height)
 	return paneStyle.Render(strings.Join(lines, "\n"))
 }
 
 func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string {
+	m.syncHapticFlash()
+
 	paneBadge := "SIDEBAR"
 	if m.pane == paneCanvas {
 		paneBadge = "CANVAS"
 	}
+	flashPrefix := ""
+	if m.tick < m.hapticFlashUntil {
+		label := "⚡ HAPTIC"
+		if !pal.unicode {
+			label = "*BELL*"
+		}
+		if m.hapticFlashStyle != "" && wide {
+			label += ":" + strings.ToUpper(m.hapticFlashStyle)
+		}
+		flSt := lipgloss.NewStyle().Bold(true).Padding(0, 1)
+		if pal.mono {
+			flSt = flSt.Reverse(true)
+		} else {
+			flSt = flSt.Foreground(lipgloss.Color("#0B1120")).Background(lipgloss.Color(pal.warning))
+		}
+		flashPrefix = flSt.Render(label) + " "
+	}
+
 	var hints string
 	if wide {
 		hints = fmt.Sprintf("[%s]  Click/↑↓ nav · Tab focus · Enter · i src · r reload · [/] route · q quit", paneBadge)
@@ -1060,21 +1298,32 @@ func (m *AppModel) renderFooter(width int, wide bool, pal uiShellPalette) string
 			ann := m.lastRender.LiveAnnouncements[len(m.lastRender.LiveAnnouncements)-1].Text
 			if ann != "" {
 				cand := hints + "  │  " + ann
-				if lipgloss.Width(cand) <= width-2 {
+				if lipgloss.Width(flashPrefix)+lipgloss.Width(cand) <= width-2 {
 					hints = cand
 				}
 			}
 		}
 	} else {
-		hints = fmt.Sprintf("[%s] Click · [/] route · Tab · Enter · i src · q quit", paneBadge)
+		hints = fmt.Sprintf("[%s] [/] route · Tab · i src · q quit", paneBadge)
 	}
-	st := pal.fgStyle(pal.muted).Width(width).Padding(0, 1)
+
+	padX := 1
+	if width < 20 {
+		padX = 0
+	}
+	availW := max(1, width-padX*2)
+	full := flashPrefix + hints
+	if lipgloss.Width(full) > availW {
+		full = ansi.Truncate(full, availW, "…")
+	}
+
+	st := pal.fgStyle(pal.muted).Width(width).Padding(0, padX)
 	if !pal.mono {
 		st = st.Background(lipgloss.Color(pal.selBg))
 	} else {
 		st = st.Reverse(true)
 	}
-	return st.Render(hints)
+	return st.Render(full)
 }
 
 func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) (string, []uiRect, uiRect, uiRect) {
@@ -1085,17 +1334,76 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	if boxW < 40 {
 		boxW = width - 2
 	}
+	if boxW > width {
+		boxW = width
+	}
+	if boxW < 14 {
+		boxW = max(8, width)
+	}
+
 	boxH := height - 6
 	if boxH < 10 {
 		boxH = height - 2
 	}
-	innerW := boxW - 6
-	innerH := boxH - 6
+	if boxH > height {
+		boxH = height
+	}
+	if boxH < 6 {
+		boxH = max(4, height)
+	}
 
-	tabNames := []string{"1: VML", "2: bubbletea.vss", "3: tokens.vss"}
+	padY, padX := 1, 2
+	if width < 58 || height < 14 {
+		padY, padX = 0, 1
+	}
+	innerW := max(8, boxW-2-padX*2)
+	innerH := max(1, boxH-2-padY*2-3)
+
+	isCopied := m.tick < m.inspectorCopiedUntil
+
+	// Adaptive tab labels so the tab bar NEVER wraps onto 2 lines and tab/copy
+	// HitRects remain cell-accurate at all widths including narrow 36..58 cols!
+	var (
+		tabNames  []string
+		copyLabel string
+		tabPadX   int
+		tabGap    int
+		copyGap   int
+	)
+	fullCopy := "[Copy]"
+	if isCopied {
+		fullCopy = "[Copied!]"
+	}
+	// Full width: len(" 1: VML ") + len(" 2: bubbletea.vss ") + len(" 3: tokens.vss ") + 2 + len(" [Copied!] ") = 54.
+	if innerW >= 54 {
+		tabNames = []string{"1: VML", "2: bubbletea.vss", "3: tokens.vss"}
+		copyLabel = fullCopy
+		tabPadX = 1
+		tabGap = 0
+		copyGap = 2
+	} else if innerW >= 25 {
+		tabNames = []string{"[1]VML", "[2]VSS", "[3]Tok"}
+		copyLabel = "[Cp]"
+		if isCopied {
+			copyLabel = "[Ok!]"
+		}
+		tabPadX = 0
+		tabGap = 1
+		copyGap = 1
+	} else {
+		tabNames = []string{"1", "2", "3"}
+		copyLabel = "[C]"
+		if isCopied {
+			copyLabel = "[!]"
+		}
+		tabPadX = 0
+		tabGap = 1
+		copyGap = 1
+	}
+
 	tabs := make([]string, 0, len(tabNames))
 	for i, name := range tabNames {
-		st := lipgloss.NewStyle().Padding(0, 1)
+		st := lipgloss.NewStyle().Padding(0, tabPadX)
 		if i == m.inspectorTab {
 			if pal.mono {
 				st = st.Reverse(true).Bold(true)
@@ -1103,15 +1411,13 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 				st = st.Bold(true).Foreground(lipgloss.Color("#0B1120")).Background(lipgloss.Color(pal.focus))
 			}
 		} else {
-			st = pal.fgStyle(pal.muted).Padding(0, 1)
+			st = pal.fgStyle(pal.muted).Padding(0, tabPadX)
 		}
 		tabs = append(tabs, st.Render(name))
 	}
 
-	copyLabel := "[Copy]"
-	copyStyle := lipgloss.NewStyle().Bold(true).Padding(0, 1)
-	if m.tick < m.inspectorCopiedUntil {
-		copyLabel = "[Copied!]"
+	copyStyle := lipgloss.NewStyle().Bold(true).Padding(0, tabPadX)
+	if isCopied {
 		if pal.mono {
 			copyStyle = copyStyle.Reverse(true)
 		} else {
@@ -1124,21 +1430,37 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	}
 	copyBtn := copyStyle.Render(copyLabel)
 
-	tabsJoined := lipgloss.JoinHorizontal(lipgloss.Top, tabs...)
-	copyGap := 2
-	tabBar := tabsJoined + strings.Repeat(" ", copyGap) + copyBtn
+	tabSep := strings.Repeat(" ", tabGap)
+	var tabsJoinedBuilder strings.Builder
+	for i, ts := range tabs {
+		if i > 0 && tabGap > 0 {
+			tabsJoinedBuilder.WriteString(tabSep)
+		}
+		tabsJoinedBuilder.WriteString(ts)
+	}
+	tabBar := tabsJoinedBuilder.String() + strings.Repeat(" ", copyGap) + copyBtn
 
-	titlePart := pal.fgStyle(pal.accent).Bold(true).Render("Source Inspector")
+	titleStr := "Source Inspector"
 	closeText := "  (1-3 tabs · c Copy · wheel/↑↓ scroll · i/Esc close)"
-	if lipgloss.Width(titlePart)+len(closeText) > innerW {
+	if len(titleStr)+len(closeText) > innerW {
 		closeText = "  [Esc/Click close]"
 	}
+	if len(titleStr)+len(closeText) > innerW {
+		closeText = " [Esc]"
+	}
+	if len(titleStr)+len(closeText) > innerW {
+		titleStr = "Source"
+		if len(titleStr)+len(closeText) > innerW {
+			closeText = " [x]"
+		}
+	}
+	titlePart := pal.fgStyle(pal.accent).Bold(true).Render(titleStr)
 	closeHint := pal.fgStyle(pal.muted).Faint(true).Render(closeText)
 	titleLine := titlePart + closeHint
 
-	// Box frame offset: Border(double)=1 left / 1 top, Padding(1, 2)=2 left / 1 top -> inner origin at (3, 2).
-	const innerOriginX = 3
-	const innerOriginY = 2
+	// Box frame offset: Border(double)=1 left / 1 top + Padding(padY, padX).
+	innerOriginX := 1 + padX
+	innerOriginY := 1 + padY
 	localClose := uiRect{
 		X: innerOriginX + lipgloss.Width(titlePart),
 		Y: innerOriginY,
@@ -1148,7 +1470,10 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	tabY := innerOriginY + lipgloss.Height(titleLine)
 	localTabs := make([]uiRect, 0, len(tabs))
 	tx := innerOriginX
-	for _, ts := range tabs {
+	for i, ts := range tabs {
+		if i > 0 {
+			tx += tabGap
+		}
 		tw, th := lipgloss.Size(ts)
 		localTabs = append(localTabs, uiRect{X: tx, Y: tabY, W: tw, H: th})
 		tx += tw
@@ -1172,9 +1497,13 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 	for i := m.inspectorOff; i < end; i++ {
 		num := pal.fgStyle(pal.muted).Faint(true).Render(fmt.Sprintf("%3d │ ", i+1))
 		code := rawLines[i]
-		maxCodeW := max(10, innerW-7)
+		maxCodeW := max(4, innerW-7)
 		if len([]rune(code)) > maxCodeW {
-			code = string([]rune(code)[:maxCodeW-1]) + "…"
+			if maxCodeW <= 1 {
+				code = string([]rune(code)[:maxCodeW])
+			} else {
+				code = string([]rune(code)[:maxCodeW-1]) + "…"
+			}
 		}
 		var highlighted string
 		if pal.mono {
@@ -1196,7 +1525,7 @@ func (m *AppModel) renderSourceInspector(width, height int, pal uiShellPalette) 
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
-		Padding(1, 2).
+		Padding(padY, padX).
 		Width(boxW).
 		Height(boxH)
 	if !pal.mono {

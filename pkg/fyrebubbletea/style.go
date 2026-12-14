@@ -1057,7 +1057,7 @@ func SupportedElements() []string {
 		"Grid", "Spacer", "Divider", "Rule", "ScrollView", "Viewport", "Modal", "Popup",
 		"Text", "Paragraph", "Heading", "Label", "Span", "Markdown", "Badge", "Tag", "Code",
 		"Image", "AsyncImage",
-		"Button", "TextInput", "Input", "TextArea", "SearchBar", "SearchInput",
+		"Button", "TextInput", "TextField", "Input", "TextArea", "SearchBar", "SearchInput",
 		"Checkbox", "Toggle", "Switch", "RadioGroup", "RadioItem", "Radio",
 		"Slider", "Stepper", "NumberInput", "Select", "Option", "Tabs", "Tab", "Link",
 		"List", "ListItem", "Table", "Cell", "Header",

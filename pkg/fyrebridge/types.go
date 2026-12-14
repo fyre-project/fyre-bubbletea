@@ -1097,6 +1097,16 @@ func NewLifecycleTemplateStore(cacheDir string) *LifecycleTemplateStore {
 	return s
 }
 
+// CacheDir returns the configured Tier 2 per-origin disk cache directory (empty if in-memory only).
+func (s *LifecycleTemplateStore) CacheDir() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cacheDir
+}
+
 // OriginKey normalizes a raw URL to `scheme://host[:port]` for per-origin cache scoping.
 func OriginKey(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
@@ -1384,8 +1394,18 @@ func (s *LifecycleTemplateStore) persistOriginToDiskLocked(origin string, templa
 		return
 	}
 	dst := s.diskCachePath(origin)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+	f, err := os.CreateTemp(s.cacheDir, ".lifecycle-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return
 	}
 	if err := os.Rename(tmp, dst); err != nil {

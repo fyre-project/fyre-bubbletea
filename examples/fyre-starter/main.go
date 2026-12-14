@@ -25,11 +25,14 @@ type starterModel struct {
 var _ tea.Model = (*starterModel)(nil)
 
 func (m *starterModel) Init() tea.Cmd {
-	return tea.RequestBackgroundColor
+	return tea.Batch(tea.RequestBackgroundColor, m.engine.WaitImageLoadedCmd())
 }
 
 func (m *starterModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case fyrebubbletea.ImageLoadedMsg:
+		return m, m.engine.WaitImageLoadedCmd()
+
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
 			m.width = msg.Width
@@ -82,6 +85,7 @@ func (m *starterModel) View() tea.View {
 	v := tea.NewView(m.lastRender.Content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeAllMotion
+	v.KeyboardEnhancements.ReportEventTypes = true
 	v.WindowTitle = "Fyre Bubble Tea Starter"
 	return v
 }
@@ -99,6 +103,7 @@ func main() {
 	profile.Cols, profile.Rows = *cols, *rows
 
 	host := fyrebridge.NewLocalVMLMockHost()
+	defer host.Close()
 	host.RegisterStylesheet("/starter.vss", fyrebridge.VSSMediaType, `
 		.starter-card {
 			Border("rounded");

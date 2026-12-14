@@ -179,6 +179,13 @@ func (m *ReachabilityMonitor) Stop() {
 	}
 }
 
+func (m *ReachabilityMonitor) detach() {
+	m.mu.Lock()
+	m.engine = nil
+	m.listeners = nil
+	m.mu.Unlock()
+}
+
 func (m *ReachabilityMonitor) defaultProbe(ctx context.Context) fyrebridge.ReachabilityState {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("FYRE_OFFLINE"))); v == "1" || v == "true" {
 		return fyrebridge.ReachabilityState{

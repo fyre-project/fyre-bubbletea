@@ -72,34 +72,102 @@ func RenderHighlightOverlay(
 	badge := badgeStyle.Render(badgeText)
 	badgeW := lipgloss.Width(badge)
 
-	// Place badge immediately above the highlighted box (or below if y == 0).
+	frameW := width
+	if frameW <= 0 {
+		frameW = lipgloss.Width(renderedFrame)
+	}
+	frameH := height
+	if frameH <= 0 {
+		frameH = lipgloss.Height(renderedFrame)
+	}
+	if frameW > 0 && x >= frameW {
+		x = maxInt(0, frameW-1)
+	}
+	if frameH > 0 && y >= frameH {
+		y = maxInt(0, frameH-1)
+	}
+	if frameW > 0 && x+w > frameW {
+		w = maxInt(1, frameW-x)
+	}
+	if frameH > 0 && y+h > frameH {
+		h = maxInt(1, frameH-y)
+	}
+
+	// Place badge immediately above the highlighted box (or below if y == 0)
+	// so it never overlaps the highlighted widget's interior cells.
 	badgeY := y - 1
 	if badgeY < 0 {
-		badgeY = minInt(maxInt(0, height-1), y+h)
+		badgeY = minInt(maxInt(0, frameH-1), y+h)
 	}
 	badgeX := x
-	if width > 0 && badgeX+badgeW > width {
-		badgeX = maxInt(0, width-badgeW)
+	if frameW > 0 && badgeX+badgeW > frameW {
+		badgeX = maxInt(0, frameW-badgeW)
 	}
 
-	// Render a crisp highlight frame around the target box dimensions.
-	frameStyle := lipgloss.NewStyle().
-		Border(pal.normalBorder()).
-		Width(maxInt(2, w)).
-		Height(maxInt(1, h))
+	// Draw ONLY the 1-cell border perimeter (┌─┐│└─┘ or ASCII +-+|+-+) as thin
+	// edge strips so every single interior cell of the highlighted widget stays
+	// 100% preserved and visible!
+	border := pal.normalBorder()
+	edgeStyle := lipgloss.NewStyle().Bold(true)
 	if !pal.mono {
-		frameStyle = frameStyle.BorderForeground(lipgloss.Color("#F59E0B"))
+		edgeStyle = edgeStyle.Foreground(lipgloss.Color("#F59E0B"))
 	}
-	highlightBox := frameStyle.Render("")
 
-	boxX := maxInt(0, x-1)
-	boxY := maxInt(0, y-1)
+	layers := make([]*lipgloss.Layer, 0, 6)
+	layers = append(layers, lipgloss.NewLayer(renderedFrame).X(0).Y(0).Z(0))
 
-	comp := lipgloss.NewCompositor(
-		lipgloss.NewLayer(renderedFrame).X(0).Y(0).Z(0),
-		lipgloss.NewLayer(highlightBox).X(boxX).Y(boxY).Z(15),
-		lipgloss.NewLayer(badge).X(badgeX).Y(badgeY).Z(25),
-	)
+	hasLeft := x > 0
+	hasRight := frameW <= 0 || x+w < frameW
+	horizX := x
+	if hasLeft {
+		horizX = x - 1
+	}
+
+	if y > 0 {
+		var top strings.Builder
+		if hasLeft {
+			top.WriteString(border.TopLeft)
+		}
+		top.WriteString(strings.Repeat(border.Top, w))
+		if hasRight {
+			top.WriteString(border.TopRight)
+		}
+		layers = append(layers, lipgloss.NewLayer(edgeStyle.Render(top.String())).X(horizX).Y(y-1).Z(15))
+	}
+
+	if frameH <= 0 || y+h < frameH {
+		var bot strings.Builder
+		if hasLeft {
+			bot.WriteString(border.BottomLeft)
+		}
+		bot.WriteString(strings.Repeat(border.Bottom, w))
+		if hasRight {
+			bot.WriteString(border.BottomRight)
+		}
+		layers = append(layers, lipgloss.NewLayer(edgeStyle.Render(bot.String())).X(horizX).Y(y+h).Z(15))
+	}
+
+	if hasLeft && h > 0 {
+		leftCell := edgeStyle.Render(border.Left)
+		leftLines := make([]string, h)
+		for i := range leftLines {
+			leftLines[i] = leftCell
+		}
+		layers = append(layers, lipgloss.NewLayer(strings.Join(leftLines, "\n")).X(x-1).Y(y).Z(15))
+	}
+
+	if hasRight && h > 0 {
+		rightCell := edgeStyle.Render(border.Right)
+		rightLines := make([]string, h)
+		for i := range rightLines {
+			rightLines[i] = rightCell
+		}
+		layers = append(layers, lipgloss.NewLayer(strings.Join(rightLines, "\n")).X(x+w).Y(y).Z(15))
+	}
+
+	layers = append(layers, lipgloss.NewLayer(badge).X(badgeX).Y(badgeY).Z(25))
+
+	comp := lipgloss.NewCompositor(layers...)
 	return comp.Render()
 }
 
@@ -228,6 +296,12 @@ func (s *DevToolsServer) Stop() {
 	if eng != nil && eng.Host != nil {
 		eng.Host.StopDevTools()
 	}
+}
+
+func (s *DevToolsServer) detach() {
+	s.mu.Lock()
+	s.engine = nil
+	s.mu.Unlock()
 }
 
 // Info returns the active DevToolsInfo snapshot.

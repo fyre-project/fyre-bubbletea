@@ -25,6 +25,7 @@ type RenderContext struct {
 	FocusedNodeID    fyrebridge.NodeID
 	Tick             int
 	SelectedRows     map[fyrebridge.NodeID]int
+	TextCursors      map[fyrebridge.NodeID]int
 	LifecycleContext map[string]string
 	IsOverlayPass    bool
 	Elements         *ElementRegistry
@@ -70,6 +71,7 @@ type RenderResult struct {
 	ActiveLifecycleTier fyrebridge.LifecycleTemplateTier
 	HasModal            bool
 	HasDialog           bool
+	HasFilePicker       bool
 	IsFrozenSnapshot    bool
 }
 
@@ -231,6 +233,7 @@ func NewRenderContext(width, height int, profile fyrebridge.ClientProfile, focus
 		FocusedNodeID:    focusedID,
 		Tick:             tick,
 		SelectedRows:     make(map[fyrebridge.NodeID]int),
+		TextCursors:      make(map[fyrebridge.NodeID]int),
 		LifecycleContext: make(map[string]string),
 		OverlayActions:   make(map[fyrebridge.NodeID]string),
 		Elements:         defaultElementRegistry,
@@ -246,11 +249,11 @@ var defaultElementRegistry = NewElementRegistry()
 // Lip Gloss string constrained to width x height, while syncing live cell rects,
 // renderedText, scroll metrics, and viewport into session.Geometry.
 func RenderSession(engine *Engine, session *TabSession, width, height, tick int) RenderResult {
-	if width < 20 {
-		width = 20
+	if width <= 0 {
+		width = 80
 	}
-	if height < 6 {
-		height = 6
+	if height <= 0 {
+		height = 24
 	}
 	var profile fyrebridge.ClientProfile
 	if engine != nil {
@@ -265,6 +268,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 
 	ctx := NewRenderContext(width, height, profile, session.FocusedNodeID(), tick)
 	ctx.SelectedRows = session.snapshotSelectedRows()
+	ctx.TextCursors = session.snapshotTextCursors()
 	ctx.Store = session.Store
 	ctx.Transitions = session.Transitions
 	ctx.BaseURL = session.CurrentURL()
@@ -383,7 +387,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 		savedFocusables := ctx.FocusableIDs
 		ctx.FocusableIDs = modalFocusables
 		for _, m := range ctx.ModalNodes {
-			modalBlock := renderModalOverlayBlock(m, ctx, width)
+			modalBlock := renderModalOverlayBlock(m, ctx, width, height)
 			if strings.EqualFold(attrOr(m, "presentation", ""), "fullscreencover") {
 				finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(modalBlock.text)), lipgloss.Left, lipgloss.Top, modalBlock)
 			} else {
@@ -424,7 +428,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 				"failedURL":    failedURL,
 				"tier":         fmt.Sprintf("Tier %d (%s)", tmpl.Tier, tmpl.Tier.String()),
 			}
-			overlayBlock := renderLifecycleTemplateBlock(tmpl, overlayCtx, width)
+			overlayBlock := renderLifecycleTemplateBlock(tmpl, overlayCtx, width, height)
 			if tmpl.Presentation == fyrebridge.LifecyclePresentationReplace || strings.TrimSpace(baseBlock.text) == "" {
 				finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(overlayBlock.text)), lipgloss.Center, lipgloss.Center, overlayBlock)
 			} else {
@@ -440,8 +444,18 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	// Native Modal Dialog overlay (Alert / Confirm / Prompt).
 	dlg := session.ActiveDialog()
 	if dlg != nil {
-		dlgBlock := renderDialogOverlayBlock(dlg, session.DialogPromptValue(), ctx.palette, width)
+		dlgBlock := renderDialogOverlayBlock(dlg, session.DialogPromptValue(), session.DialogSelectedButton(), ctx.palette, width, height)
 		finalBlock = compositeCenteredBlock(finalBlock.text, dlgBlock, width, height)
+	}
+
+	// Interactive TUI File Picker modal overlay (`fyre.filePicker`).
+	hasFilePicker := false
+	if engine != nil {
+		if fp := engine.FilePicker(); fp != nil && fp.IsOpen() {
+			hasFilePicker = true
+			fpBlock := renderFilePickerOverlayBlock(fp, ctx.palette, width, height)
+			finalBlock = compositeCenteredBlock(finalBlock.text, fpBlock, width, height)
+		}
 	}
 
 	// Sync live GeometrySnapshot (all 14 crane_geometry_* functions) on every render!
@@ -556,6 +570,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 		ActiveLifecycleTier: activeTier,
 		HasModal:            hasModal,
 		HasDialog:           dlg != nil,
+		HasFilePicker:       hasFilePicker,
 		IsFrozenSnapshot:    isFrozen,
 	}
 }
@@ -745,7 +760,7 @@ func renderElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	// Interactive Controls
 	case "Button":
 		blk = renderButtonBlock(node, ctx, maxWidth)
-	case "TextInput", "Input":
+	case "TextInput", "TextField", "Input":
 		blk = renderTextInputBlock(node, ctx, maxWidth)
 	case "TextArea":
 		blk = renderTextAreaBlock(node, ctx, maxWidth)
@@ -2049,22 +2064,23 @@ func renderTextInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 		}
 	}
 
+	valStyle := pal.applyFg(lipgloss.NewStyle(), pal.fg)
+	if disabled {
+		valStyle = valStyle.Faint(true)
+	}
+	curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
+
 	var inner string
 	if displayVal == "" {
 		phStyle := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgSubtle)
-		if focused {
-			curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
+		if focused && !disabled {
 			inner = curStyle.Render(cursor) + phStyle.Render(placeholder)
 		} else {
 			inner = phStyle.Render(placeholder)
 		}
 	} else {
-		valStyle := pal.applyFg(lipgloss.NewStyle(), pal.fg)
-		if disabled {
-			valStyle = valStyle.Faint(true)
-		}
-		curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
-		inner = valStyle.Render(displayVal) + curStyle.Render(cursor)
+		pos := textCursorPos(ctx, node.ID, len([]rune(displayVal)))
+		inner = renderTextWithCursor(displayVal, pos, focused && !disabled, valStyle, curStyle, cursor, pal)
 	}
 
 	inputW := minInt(maxWidth, 44)
@@ -2147,24 +2163,31 @@ func renderTextAreaBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 	}
 
 	var lines []string
+	cursorLineIdx := 0
 	if val == "" {
 		phStyle := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgSubtle)
-		if focused {
+		if focused && !disabled {
 			curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
 			lines = []string{curStyle.Render(cursor) + phStyle.Render(placeholder)}
 		} else {
 			lines = []string{phStyle.Render(placeholder)}
 		}
 	} else {
-		rawLines := strings.Split(val, "\n")
+		runes := []rune(val)
+		pos := textCursorPos(ctx, node.ID, len(runes))
+		spans := computeRuneLines(runes)
+		curLine, curCol := lineIndexForCursor(spans, pos)
+		cursorLineIdx = curLine
+
 		valStyle := pal.applyFg(lipgloss.NewStyle(), pal.fg)
 		if disabled {
 			valStyle = valStyle.Faint(true)
 		}
 		curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
-		for i, ln := range rawLines {
-			if i == len(rawLines)-1 && cursor != "" {
-				lines = append(lines, valStyle.Render(ln)+curStyle.Render(cursor))
+		for i, sp := range spans {
+			ln := string(runes[sp.start:sp.end])
+			if i == curLine && cursor != "" {
+				lines = append(lines, renderTextWithCursor(ln, curCol, true, valStyle, curStyle, cursor, pal))
 			} else {
 				lines = append(lines, valStyle.Render(ln))
 			}
@@ -2174,7 +2197,14 @@ func renderTextAreaBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 		lines = append(lines, "")
 	}
 	if len(lines) > rows {
-		lines = lines[len(lines)-rows:]
+		startLine := 0
+		if cursorLineIdx >= rows {
+			startLine = cursorLineIdx - rows + 1
+		}
+		if startLine+rows > len(lines) {
+			startLine = len(lines) - rows
+		}
+		lines = lines[startLine : startLine+rows]
 	}
 
 	borderColor := pal.border
@@ -2248,7 +2278,7 @@ func renderSearchBarBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	var body string
 	if val == "" {
 		phStyle := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgSubtle)
-		if focused {
+		if focused && !disabled {
 			curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
 			body = curStyle.Render(cursor) + phStyle.Render(placeholder)
 		} else {
@@ -2260,7 +2290,8 @@ func renderSearchBarBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 			valStyle = valStyle.Faint(true)
 		}
 		curStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus)
-		body = valStyle.Render(val) + curStyle.Render(cursor)
+		pos := textCursorPos(ctx, node.ID, len([]rune(val)))
+		body = renderTextWithCursor(val, pos, focused && !disabled, valStyle, curStyle, cursor, pal)
 	}
 
 	searchW := minInt(maxWidth, 48)
@@ -2448,14 +2479,16 @@ func renderRadioItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
 	disabled := isARIADisabled(node)
-	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateBool {
-		selected = node.ControlState.Bool
-	} else if v, ok := node.Attr("selected"); ok && isTruthyAttr(v) {
-		selected = true
-	} else if v, ok := node.Attr("checked"); ok && isTruthyAttr(v) {
-		selected = true
-	} else if v, ok := node.Attr("aria-checked"); ok && isTruthyAttr(v) {
-		selected = true
+	if !selected {
+		if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateBool {
+			selected = node.ControlState.Bool
+		} else if v, ok := node.Attr("selected"); ok && isTruthyAttr(v) {
+			selected = true
+		} else if v, ok := node.Attr("checked"); ok && isTruthyAttr(v) {
+			selected = true
+		} else if v, ok := node.Attr("aria-checked"); ok && isTruthyAttr(v) {
+			selected = true
+		}
 	}
 
 	dot := "( )"
@@ -3218,7 +3251,7 @@ func renderProgress(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 	pal := ctx.palette
 	val, minV, maxV := extractNumericRange(node)
 	if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
-		val = ctx.Transitions.Step(node.ID, val, ctx.Tick, ctx.Profile.ReducedMotion)
+		val = ctx.Transitions.StepKey(transitionKeyForNode(node), val, ctx.Tick, ctx.Profile.ReducedMotion)
 	}
 	ratio := 0.0
 	if maxV > minV {
@@ -3262,7 +3295,7 @@ func renderLineGauge(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	pal := ctx.palette
 	val, minV, maxV := extractNumericRange(node)
 	if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
-		val = ctx.Transitions.Step(node.ID, val, ctx.Tick, ctx.Profile.ReducedMotion)
+		val = ctx.Transitions.StepKey(transitionKeyForNode(node), val, ctx.Tick, ctx.Profile.ReducedMotion)
 	}
 	ratio := 0.0
 	if maxV > minV {
@@ -3587,7 +3620,7 @@ func renderAnimatedCounter(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 	if !ctx.Profile.ReducedMotion && isTruthyExplicit(node, "live") {
 		display = target + float64(ctx.Tick%100)
 	} else if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
-		display = ctx.Transitions.Step(node.ID, target, ctx.Tick, ctx.Profile.ReducedMotion)
+		display = ctx.Transitions.StepKey(transitionKeyForNode(node), target, ctx.Tick, ctx.Profile.ReducedMotion)
 	}
 	prefix := attrOr(node, "prefix", "")
 	suffix := attrOr(node, "suffix", "")
@@ -3621,69 +3654,188 @@ func renderFallbackElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext
 	return wrapStyleBlock(box, body)
 }
 
-func renderModalOverlayBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+func textCursorPos(ctx *RenderContext, nodeID fyrebridge.NodeID, textLen int) int {
+	if ctx != nil && ctx.TextCursors != nil {
+		if pos, ok := ctx.TextCursors[nodeID]; ok {
+			if pos < 0 {
+				return 0
+			}
+			if pos > textLen {
+				return textLen
+			}
+			return pos
+		}
+	}
+	return textLen
+}
+
+func renderTextWithCursor(val string, pos int, showCursor bool, valStyle, curStyle lipgloss.Style, cursorGlyph string, pal themePalette) string {
+	if !showCursor || cursorGlyph == "" {
+		return valStyle.Render(val)
+	}
+	runes := []rune(val)
+	if pos < 0 {
+		pos = 0
+	}
+	if pos >= len(runes) {
+		return valStyle.Render(val) + curStyle.Render(cursorGlyph)
+	}
+	before := string(runes[:pos])
+	under := string(runes[pos : pos+1])
+	after := string(runes[pos+1:])
+	cellCur := lipgloss.NewStyle().Bold(true)
+	if pal.mono {
+		cellCur = cellCur.Reverse(true)
+	} else {
+		cellCur = pal.applyBg(pal.applyFg(cellCur, lipgloss.Color("#0B1120")), pal.borderFocus)
+	}
+	return valStyle.Render(before) + cellCur.Render(under) + valStyle.Render(after)
+}
+
+func clampOverlayBodyToHeight(body renderedBlock, maxBodyH int) renderedBlock {
+	if maxBodyH <= 0 || body.text == "" {
+		return body
+	}
+	lines := strings.Split(body.text, "\n")
+	if len(lines) <= maxBodyH {
+		return body
+	}
+	// Keep bottom interactive buttons/controls visible by scrolling down to cover
+	// the lowest HitRect (or bottom of body) when the terminal is short.
+	scrollOff := len(lines) - maxBodyH
+	if len(body.hits) > 0 {
+		maxHitBottom := 0
+		for _, h := range body.hits {
+			if b := h.Y + h.H; b > maxHitBottom {
+				maxHitBottom = b
+			}
+		}
+		if maxHitBottom <= maxBodyH {
+			scrollOff = 0
+		} else {
+			scrollOff = minInt(len(lines)-maxBodyH, maxHitBottom-maxBodyH)
+		}
+	}
+	if scrollOff < 0 {
+		scrollOff = 0
+	}
+	end := minInt(len(lines), scrollOff+maxBodyH)
+	visH := end - scrollOff
+	return renderedBlock{
+		text:  strings.Join(lines[scrollOff:end], "\n"),
+		hits:  clipHits(body.hits, scrollOff, visH),
+		boxes: clipBoxes(body.boxes, scrollOff, visH),
+	}
+}
+
+func renderModalOverlayBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth, maxHeight int) renderedBlock {
 	pal := ctx.palette
 	modalW := minInt(maxWidth-4, 62)
 	if modalW < 28 {
 		modalW = maxWidth
 	}
-	title := attrOr(node, "title", "Modal")
-	titleLine := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent).Render("◆ " + title)
-	if !pal.unicode {
-		titleLine = lipgloss.NewStyle().Bold(true).Render("* " + title)
+	if modalW < 12 {
+		modalW = maxInt(8, maxWidth)
 	}
-	innerW := maxInt(16, modalW-6)
-	body := renderVerticalChildrenBlock(node.Children, ctx, innerW, 1, lipgloss.Left)
-	content := joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{
-		{text: titleLine},
-		{text: ""},
-		body,
-	})
+	padV, padH := 1, 2
+	useSpacer := true
+	if maxHeight > 0 && maxHeight < 14 {
+		padV = 0
+		padH = 1
+		useSpacer = maxHeight >= 11
+	}
+
+	title := attrOr(node, "title", "Modal")
+	innerW := maxInt(8, modalW-2-padH*2)
+	titlePrefix := "◆ "
+	if !pal.unicode {
+		titlePrefix = "* "
+	}
+	titleText := truncatePlain(titlePrefix+title, innerW)
+	titleLine := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent).Render(titleText)
+	if !pal.unicode {
+		titleLine = lipgloss.NewStyle().Bold(true).Render(titleText)
+	}
+	bodyGap := 1
+	if maxHeight > 0 && maxHeight < 12 {
+		bodyGap = 0
+	}
+	body := renderVerticalChildrenBlock(node.Children, ctx, innerW, bodyGap, lipgloss.Left)
+
+	if maxHeight > 0 {
+		chromeH := 2 + padV*2 + lipgloss.Height(titleLine)
+		if useSpacer {
+			chromeH++
+		}
+		maxBodyH := maxInt(1, maxHeight-chromeH)
+		body = clampOverlayBodyToHeight(body, maxBodyH)
+	}
+
+	parts := []renderedBlock{{text: titleLine}}
+	if useSpacer {
+		parts = append(parts, renderedBlock{text: ""})
+	}
+	parts = append(parts, body)
+	content := joinVerticalBlocks(lipgloss.Left, 0, parts)
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
-		Padding(1, 2).
+		Padding(padV, padH).
 		Width(modalW)
 	box = pal.applyBg(pal.applyBorderFg(box, pal.accent), pal.surface)
 	return wrapStyleBlock(box, content)
 }
 
-func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, pal themePalette, maxWidth int) renderedBlock {
+func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, selectedBtn int, pal themePalette, maxWidth, maxHeight int) renderedBlock {
 	dlgW := minInt(maxWidth-4, 58)
 	if dlgW < 28 {
 		dlgW = maxWidth
 	}
-	innerW := maxInt(16, dlgW-6)
+	if dlgW < 12 {
+		dlgW = maxInt(8, maxWidth)
+	}
+
+	padV, padH := 1, 2
+	useSpacers := true
+	compactInput := false
+	if maxHeight > 0 && maxHeight < 15 {
+		padV = 0
+		padH = 1
+		useSpacers = maxHeight >= 13
+		compactInput = maxHeight < 11
+	}
+	innerW := maxInt(8, dlgW-2-padH*2)
 
 	title := req.Title
 	if title == "" {
 		title = strings.ToUpper(req.Kind.String())
 	}
-	badge := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true).Padding(0, 1), pal.accentFg), pal.accent).Render(strings.ToUpper(req.Kind.String()))
+	kindLabel := strings.ToUpper(req.Kind.String())
+	badge := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true).Padding(0, 1), pal.accentFg), pal.accent).Render(kindLabel)
 	if pal.mono {
-		badge = lipgloss.NewStyle().Reverse(true).Bold(true).Render(" " + strings.ToUpper(req.Kind.String()) + " ")
+		badge = lipgloss.NewStyle().Reverse(true).Bold(true).Render(" " + kindLabel + " ")
 	}
-	header := badge + "  " + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(title)
-	msg := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fgMuted).Render(req.Message)
+	availTitleW := maxInt(4, innerW-lipgloss.Width(badge)-2)
+	header := badge + "  " + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(truncatePlain(title, availTitleW))
 
-	sections := []renderedBlock{
-		{text: header},
-		{text: ""},
-		{text: msg},
-	}
-
+	var inputBlock renderedBlock
+	inputH := 0
 	if req.Kind == fyrebridge.DialogPrompt {
 		cursor := "█"
 		if !pal.unicode {
 			cursor = "_"
 		}
-		inputBox := lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(innerW)
-		inputBox = pal.applyBorderFg(inputBox, pal.borderFocus)
-		inputStr := inputBox.Render(pal.applyFg(lipgloss.NewStyle(), pal.fg).Render(promptVal) + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render(cursor))
-		iw, ih := lipgloss.Size(inputStr)
-		sections = append(sections,
-			renderedBlock{text: ""},
-			renderedBlock{
+		if compactInput {
+			prefix := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render("> ")
+			availValW := maxInt(4, innerW-3)
+			dispVal := promptVal
+			if runes := []rune(dispVal); len(runes) > availValW {
+				dispVal = string(runes[len(runes)-availValW:])
+			}
+			inputStr := prefix + pal.applyFg(lipgloss.NewStyle(), pal.fg).Render(dispVal) + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render(cursor)
+			iw, ih := lipgloss.Size(inputStr)
+			inputH = ih
+			inputBlock = renderedBlock{
 				text: inputStr,
 				hits: []HitRect{{
 					X: 0, Y: 0, W: iw, H: ih,
@@ -3691,14 +3843,59 @@ func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, p
 					RowIndex: -1,
 					Action:   "dialog-prompt",
 				}},
-			},
-		)
+			}
+		} else {
+			inputBox := lipgloss.NewStyle().Border(pal.roundedBorder()).Padding(0, 1).Width(innerW)
+			inputBox = pal.applyBorderFg(inputBox, pal.borderFocus)
+			inputStr := inputBox.Render(pal.applyFg(lipgloss.NewStyle(), pal.fg).Render(promptVal) + pal.applyFg(lipgloss.NewStyle().Bold(true), pal.borderFocus).Render(cursor))
+			iw, ih := lipgloss.Size(inputStr)
+			inputH = ih
+			inputBlock = renderedBlock{
+				text: inputStr,
+				hits: []HitRect{{
+					X: 0, Y: 0, W: iw, H: ih,
+					Kind:     "dialog-input",
+					RowIndex: -1,
+					Action:   "dialog-prompt",
+				}},
+			}
+		}
 	}
 
-	okBtn := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true).Padding(0, 1), pal.accentFg), pal.accent).Render("Enter · OK")
-	if pal.mono {
-		okBtn = lipgloss.NewStyle().Reverse(true).Render(" Enter: OK ")
+	okSelected := req.Kind == fyrebridge.DialogAlert || selectedBtn == 0
+	cancelSelected := req.Kind != fyrebridge.DialogAlert && selectedBtn == 1
+
+	okPrefix := ""
+	cancelPrefix := ""
+	if okSelected && req.Kind != fyrebridge.DialogAlert {
+		if pal.unicode {
+			okPrefix = "▸ "
+		} else {
+			okPrefix = "> "
+		}
+	} else if cancelSelected {
+		if pal.unicode {
+			cancelPrefix = "▸ "
+		} else {
+			cancelPrefix = "> "
+		}
 	}
+
+	okStyle := lipgloss.NewStyle().Bold(okSelected).Padding(0, 1)
+	if pal.mono {
+		if okSelected {
+			okStyle = okStyle.Reverse(true).Underline(true)
+		}
+	} else if okSelected {
+		okStyle = pal.applyBg(pal.applyFg(okStyle.Underline(true), lipgloss.Color("#0B1120")), pal.borderFocus)
+	} else {
+		okStyle = pal.applyBg(pal.applyFg(okStyle, pal.fg), pal.secondary)
+	}
+	okLabel := okPrefix + "Enter · OK"
+	if pal.mono {
+		okLabel = okPrefix + "Enter: OK"
+	}
+	okBtn := okStyle.Render(okLabel)
 	okW, okH := lipgloss.Size(okBtn)
 	okBlock := renderedBlock{
 		text: okBtn,
@@ -3709,12 +3906,24 @@ func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, p
 			Action:   "ok",
 		}},
 	}
+
 	actionsBlock := okBlock
 	if req.Kind != fyrebridge.DialogAlert {
-		cancelBtn := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Padding(0, 1), pal.fg), pal.secondary).Render("Esc · Cancel")
+		cancelStyle := lipgloss.NewStyle().Bold(cancelSelected).Padding(0, 1)
 		if pal.mono {
-			cancelBtn = "[ Esc: Cancel ]"
+			if cancelSelected {
+				cancelStyle = cancelStyle.Reverse(true).Underline(true)
+			}
+		} else if cancelSelected {
+			cancelStyle = pal.applyBg(pal.applyFg(cancelStyle.Underline(true), lipgloss.Color("#0B1120")), pal.borderFocus)
+		} else {
+			cancelStyle = pal.applyBg(pal.applyFg(cancelStyle, pal.fg), pal.secondary)
 		}
+		cancelLabel := cancelPrefix + "Esc · Cancel"
+		if pal.mono {
+			cancelLabel = cancelPrefix + "Esc: Cancel"
+		}
+		cancelBtn := cancelStyle.Render(cancelLabel)
 		cW, cH := lipgloss.Size(cancelBtn)
 		cancelBlock := renderedBlock{
 			text: cancelBtn,
@@ -3725,53 +3934,256 @@ func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, p
 				Action:   "cancel",
 			}},
 		}
-		actionsBlock = joinHorizontalBlocksWithGap([]renderedBlock{okBlock, cancelBlock}, 2, lipgloss.Top)
+		gap := 2
+		if okW+cW+gap > innerW {
+			gap = 1
+		}
+		actionsBlock = joinHorizontalBlocksWithGap([]renderedBlock{okBlock, cancelBlock}, gap, lipgloss.Top)
 	}
-	sections = append(sections, renderedBlock{text: ""}, actionsBlock)
+
+	msg := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fgMuted).Render(req.Message)
+	if maxHeight > 0 {
+		spacerCount := 0
+		if useSpacers {
+			spacerCount = 2
+			if req.Kind == fyrebridge.DialogPrompt {
+				spacerCount = 3
+			}
+		}
+		reservedH := 2 + padV*2 + lipgloss.Height(header) + inputH + lipgloss.Height(actionsBlock.text) + spacerCount
+		maxMsgH := maxHeight - reservedH
+		if maxMsgH < 1 {
+			maxMsgH = 1
+		}
+		msgLines := strings.Split(msg, "\n")
+		if len(msgLines) > maxMsgH {
+			msgLines = msgLines[:maxMsgH]
+			last := ansi.Strip(msgLines[maxMsgH-1])
+			msgLines[maxMsgH-1] = pal.applyFg(lipgloss.NewStyle(), pal.fgMuted).Render(truncatePlain(last, maxInt(4, innerW-1)) + "…")
+			msg = strings.Join(msgLines, "\n")
+		}
+	}
+
+	sections := []renderedBlock{{text: header}}
+	if useSpacers {
+		sections = append(sections, renderedBlock{text: ""})
+	}
+	if strings.TrimSpace(req.Message) != "" {
+		sections = append(sections, renderedBlock{text: msg})
+	}
+	if req.Kind == fyrebridge.DialogPrompt {
+		if useSpacers {
+			sections = append(sections, renderedBlock{text: ""})
+		}
+		sections = append(sections, inputBlock)
+	}
+	if useSpacers {
+		sections = append(sections, renderedBlock{text: ""})
+	}
+	sections = append(sections, actionsBlock)
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
-		Padding(1, 2).
+		Padding(padV, padH).
 		Width(dlgW)
 	box = pal.applyBg(pal.applyBorderFg(box, pal.borderFocus), pal.surface)
 	return wrapStyleBlock(box, joinVerticalBlocks(lipgloss.Left, 0, sections))
 }
 
-func renderLifecycleTemplateBlock(tmpl *fyrebridge.LifecycleTemplate, ctx *RenderContext, maxWidth int) renderedBlock {
+func renderFilePickerOverlayBlock(fp *TUIFilePicker, pal themePalette, maxWidth, maxHeight int) renderedBlock {
+	boxW := minInt(maxWidth-4, 68)
+	if boxW < 30 {
+		boxW = maxWidth
+	}
+	if boxW < 14 {
+		boxW = maxInt(10, maxWidth)
+	}
+	padV, padH := 1, 2
+	if maxHeight > 0 && maxHeight < 15 {
+		padV = 0
+		padH = 1
+	}
+	innerW := maxInt(10, boxW-2-padH*2)
+
+	title := fp.Title()
+	curDir := fp.CurrentDir()
+	entries := fp.Entries()
+	cursor := fp.Cursor()
+
+	headerText := truncatePlain("📁 "+title+": "+curDir, innerW)
+	if !pal.unicode {
+		headerText = truncatePlain("[D] "+title+": "+curDir, innerW)
+	}
+	header := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent).Render(headerText)
+
+	upLabel := "  .. (parent directory)"
+	upLine := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.info).Render(truncatePlain(upLabel, innerW))
+	upW, upH := lipgloss.Size(upLine)
+	upBlock := renderedBlock{
+		text: upLine,
+		hits: []HitRect{{
+			X: 0, Y: 0, W: maxInt(upW, innerW), H: upH,
+			Kind:     "filepicker-up",
+			RowIndex: -1,
+			Action:   "up",
+		}},
+	}
+
+	okBtn := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true).Padding(0, 1), lipgloss.Color("#0B1120")), pal.borderFocus).Render("Enter · Select")
+	cancelBtn := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Padding(0, 1), pal.fg), pal.secondary).Render("Esc · Cancel")
+	if pal.mono {
+		okBtn = lipgloss.NewStyle().Reverse(true).Render(" Enter: Select ")
+		cancelBtn = "[ Esc: Cancel ]"
+	}
+	okW, okH := lipgloss.Size(okBtn)
+	cW, cH := lipgloss.Size(cancelBtn)
+	actionsBlock := joinHorizontalBlocksWithGap([]renderedBlock{
+		{
+			text: okBtn,
+			hits: []HitRect{{X: 0, Y: 0, W: okW, H: okH, Kind: "filepicker-confirm", RowIndex: -1, Action: "confirm"}},
+		},
+		{
+			text: cancelBtn,
+			hits: []HitRect{{X: 0, Y: 0, W: cW, H: cH, Kind: "filepicker-cancel", RowIndex: -1, Action: "cancel"}},
+		},
+	}, 2, lipgloss.Top)
+
+	// Fit entry rows cleanly inside maxHeight so action buttons NEVER clip.
+	maxRows := 10
+	if maxHeight > 0 {
+		reserved := 2 + padV*2 + lipgloss.Height(header) + upH + lipgloss.Height(actionsBlock.text) + 1
+		maxRows = maxInt(1, maxHeight-reserved)
+		if maxRows > 12 {
+			maxRows = 12
+		}
+	}
+
+	var rowBlocks []renderedBlock
+	if len(entries) == 0 {
+		rowBlocks = append(rowBlocks, renderedBlock{
+			text: pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render("  (empty directory)"),
+		})
+	} else {
+		start := 0
+		if cursor >= maxRows {
+			start = cursor - maxRows + 1
+		}
+		end := minInt(len(entries), start+maxRows)
+		for i := start; i < end; i++ {
+			ent := entries[i]
+			marker := "  "
+			if i == cursor {
+				if pal.unicode {
+					marker = "▸ "
+				} else {
+					marker = "> "
+				}
+			}
+			suffix := ""
+			if ent.IsDir {
+				suffix = "/"
+			}
+			line := truncatePlain(marker+ent.Name+suffix, innerW)
+			st := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fg)
+			if i == cursor {
+				if pal.mono {
+					st = st.Reverse(true).Bold(true)
+				} else {
+					st = pal.applyBg(pal.applyFg(st.Bold(true), pal.borderFocus), pal.selectBg)
+				}
+			} else if ent.IsDir {
+				st = pal.applyFg(st.Bold(true), pal.info)
+			}
+			rendered := st.Render(line)
+			rw, rh := lipgloss.Size(rendered)
+			rowBlocks = append(rowBlocks, renderedBlock{
+				text: rendered,
+				hits: []HitRect{{
+					X: 0, Y: 0, W: rw, H: rh,
+					Kind:     "filepicker-item",
+					RowIndex: i,
+				}},
+			})
+		}
+	}
+
+	sections := []renderedBlock{
+		{text: header},
+		upBlock,
+	}
+	sections = append(sections, rowBlocks...)
+	if maxHeight <= 0 || maxHeight >= 12 {
+		sections = append(sections, renderedBlock{text: ""})
+	}
+	sections = append(sections, actionsBlock)
+
+	box := lipgloss.NewStyle().
+		Border(pal.doubleBorder()).
+		Padding(padV, padH).
+		Width(boxW)
+	box = pal.applyBg(pal.applyBorderFg(box, pal.accent), pal.surface)
+	return wrapStyleBlock(box, joinVerticalBlocks(lipgloss.Left, 0, sections))
+}
+
+func renderLifecycleTemplateBlock(tmpl *fyrebridge.LifecycleTemplate, ctx *RenderContext, maxWidth, maxHeight int) renderedBlock {
 	pal := ctx.palette
 	boxW := minInt(maxWidth-4, 66)
 	if boxW < 30 {
 		boxW = maxWidth
 	}
-	innerW := maxInt(16, boxW-6)
+	if boxW < 12 {
+		boxW = maxInt(8, maxWidth)
+	}
+	padV, padH := 1, 2
+	useSpacer := true
+	if maxHeight > 0 && maxHeight < 14 {
+		padV = 0
+		padH = 1
+		useSpacer = maxHeight >= 11
+	}
+	innerW := maxInt(8, boxW-2-padH*2)
 
 	tierBadge := pal.applyBg(pal.applyFg(lipgloss.NewStyle().Bold(true).Padding(0, 1), lipgloss.Color("#0B1120")), pal.warning).Render(fmt.Sprintf("VML §5 · Tier %d (%s)", tmpl.Tier, tmpl.Tier.String()))
 	if pal.mono {
 		tierBadge = lipgloss.NewStyle().Reverse(true).Render(fmt.Sprintf(" VML s5 Tier %d (%s) ", tmpl.Tier, tmpl.Tier.String()))
 	}
 	body := renderNodeBlock(tmpl.Subtree, ctx, innerW)
-	content := joinVerticalBlocks(lipgloss.Left, 0, []renderedBlock{
-		{text: tierBadge},
-		{text: ""},
-		body,
-	})
+	if maxHeight > 0 {
+		chromeH := 2 + padV*2 + lipgloss.Height(tierBadge)
+		if useSpacer {
+			chromeH++
+		}
+		body = clampOverlayBodyToHeight(body, maxInt(1, maxHeight-chromeH))
+	}
+	parts := []renderedBlock{{text: tierBadge}}
+	if useSpacer {
+		parts = append(parts, renderedBlock{text: ""})
+	}
+	parts = append(parts, body)
+	content := joinVerticalBlocks(lipgloss.Left, 0, parts)
 
 	box := lipgloss.NewStyle().
 		Border(pal.doubleBorder()).
-		Padding(1, 2).
+		Padding(padV, padH).
 		Width(boxW)
 	box = pal.applyBg(pal.applyBorderFg(box, pal.warning), pal.surface)
 	return wrapStyleBlock(box, content)
 }
 
 func compositeCenteredBlock(base string, overlay renderedBlock, width, height int) renderedBlock {
-	baseH := lipgloss.Height(base)
 	overlayW, overlayH := lipgloss.Size(overlay.text)
-	canvasW := maxInt(width, maxInt(lipgloss.Width(base), overlayW))
-	canvasH := maxInt(height, maxInt(baseH, overlayH+2))
+	canvasW := maxInt(width, overlayW)
+	canvasH := maxInt(height, overlayH)
 
 	if strings.TrimSpace(base) == "" {
 		return placeBlock(canvasW, canvasH, lipgloss.Center, lipgloss.Center, overlay)
+	}
+
+	// Keep base bounded to canvasH so compositing never pushes a centered overlay
+	// below the visible viewport height on short terminals.
+	baseLines := strings.Split(base, "\n")
+	if len(baseLines) > canvasH {
+		base = strings.Join(baseLines[:canvasH], "\n")
 	}
 
 	x := (canvasW - overlayW) / 2

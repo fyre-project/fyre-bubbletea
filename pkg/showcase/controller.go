@@ -3,6 +3,8 @@ package showcase
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -11,6 +13,20 @@ import (
 	"dev.fyre.bubbletea/pkg/fyrebridge"
 	"dev.fyre.bubbletea/pkg/fyrebubbletea"
 )
+
+// DefaultLifecycleCacheDir returns the default Tier 2 per-origin lifecycle
+// template cache directory under the user's OS cache directory.
+func DefaultLifecycleCacheDir() string {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		if home, herr := os.UserHomeDir(); herr == nil && strings.TrimSpace(home) != "" {
+			base = filepath.Join(home, ".cache")
+		} else {
+			return ""
+		}
+	}
+	return filepath.Join(base, "fyre", "bubbletea", "lifecycle")
+}
 
 // BenchmarkResult summarizes a 200-op live RenderCommit burst run.
 type BenchmarkResult struct {
@@ -37,9 +53,16 @@ type ShowcaseController struct {
 	onUpdate    func()
 }
 
-// NewShowcaseController initializes the mock host, Bubble Tea engine, routes,
-// stylesheets, PWA cache, and navigates to initialRoute (default "/counter").
+// NewShowcaseController initializes the mock host with Tier 2 per-origin disk
+// lifecycle caching enabled by default, Bubble Tea engine, routes, stylesheets,
+// PWA cache, and navigates to initialRoute (default "/counter").
 func NewShowcaseController(profile fyrebridge.ClientProfile, initialRoute string) (*ShowcaseController, error) {
+	return NewShowcaseControllerWithCacheDir(profile, initialRoute, DefaultLifecycleCacheDir())
+}
+
+// NewShowcaseControllerWithCacheDir initializes a ShowcaseController using an
+// explicit Tier 2 lifecycle disk cache directory (or "" for in-memory only).
+func NewShowcaseControllerWithCacheDir(profile fyrebridge.ClientProfile, initialRoute, lifecycleCacheDir string) (*ShowcaseController, error) {
 	if strings.TrimSpace(profile.Dialect) == "" {
 		profile = fyrebridge.DefaultClientProfile()
 		profile.Cols = 120
@@ -50,6 +73,9 @@ func NewShowcaseController(profile fyrebridge.ClientProfile, initialRoute string
 	}
 
 	host := fyrebridge.NewLocalVMLMockHost()
+	if strings.TrimSpace(lifecycleCacheDir) != "" {
+		host.SetLifecycleTemplateStore(fyrebridge.NewLifecycleTemplateStore(lifecycleCacheDir))
+	}
 	RegisterStylesheets(host)
 
 	engine := fyrebubbletea.NewEngine(host, profile)
@@ -74,8 +100,12 @@ func NewShowcaseController(profile fyrebridge.ClientProfile, initialRoute string
 	return ctrl, err
 }
 
-// Close releases host subscriptions.
+// Close releases host subscriptions, engine hooks/sessions, and destroys the
+// underlying Zig crane-mock host.
 func (c *ShowcaseController) Close() {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	unsubs := c.unsubs
 	c.unsubs = nil
@@ -85,7 +115,12 @@ func (c *ShowcaseController) Close() {
 			fn()
 		}
 	}
-	c.Engine.Close()
+	if c.Engine != nil {
+		c.Engine.Close()
+	}
+	if c.Host != nil {
+		c.Host.Close()
+	}
 }
 
 // SetOnUpdate registers an optional callback notified when controller state mutates.
@@ -381,7 +416,22 @@ func (c *ShowcaseController) handleActivate(domID string, _ *fyrebridge.SubtreeN
 		_ = c.Engine.SyncClientProfile(p)
 		_ = c.Engine.Reload(c.Session.ID)
 
-	// 5. /controls — native Dialog bridge
+	// 5. /controls — Button variants + native Dialog bridge
+	case "ctrl-btn-primary", "ctrl-btn-secondary", "ctrl-btn-tonal", "ctrl-btn-outlined", "ctrl-btn-danger", "ctrl-btn-ghost":
+		variant := strings.TrimPrefix(domID, "ctrl-btn-")
+		c.mu.Lock()
+		c.state.ControlButtonClicks++
+		clicks := c.state.ControlButtonClicks
+		msg := fmt.Sprintf("Activated %s button (clicks: %d)", strings.ToUpper(variant), clicks)
+		c.state.ControlLastButton = msg
+		c.mu.Unlock()
+		if el := c.Session.Store.FindByAttrID("ctrl-btn-status"); el != nil {
+			if tid := firstTextChildID(el); tid != 0 {
+				_, _ = c.Host.EmitOps(c.Session.ID, []fyrebridge.RenderOp{
+					fyrebridge.SetTextOp{NodeID: tid, Text: msg},
+				})
+			}
+		}
 	case "dlg-open-alert":
 		c.Host.RequestDialog(c.Session.ID, fyrebridge.DialogRequest{
 			Kind:    fyrebridge.DialogAlert,
@@ -465,15 +515,17 @@ func (c *ShowcaseController) handleActivate(domID string, _ *fyrebridge.SubtreeN
 		c.mu.Unlock()
 		_ = c.Engine.Reload(c.Session.ID)
 
-	// 11. /indicators — simulate load spike / normalize
+	// 11. /indicators — simulate load spike / normalize via incremental ops
+	// so <LineGauge animated="true"> smoothly interpolates across ticks!
 	case "ind-pulse":
 		c.mu.Lock()
 		c.state.IndicatorCPU = 94
 		c.state.IndicatorMem = 86
 		c.state.IndicatorNet = 91
 		c.state.IndicatorStatus = "Load spike detected — CPU 94%, autoscaler warming"
+		cpu, mem, netV, msg := c.state.IndicatorCPU, c.state.IndicatorMem, c.state.IndicatorNet, c.state.IndicatorStatus
 		c.mu.Unlock()
-		_ = c.Engine.Reload(c.Session.ID)
+		c.syncIndicatorMetrics(cpu, mem, netV, msg)
 	case "ind-reset":
 		def := DefaultShowcaseState()
 		c.mu.Lock()
@@ -481,8 +533,9 @@ func (c *ShowcaseController) handleActivate(domID string, _ *fyrebridge.SubtreeN
 		c.state.IndicatorMem = def.IndicatorMem
 		c.state.IndicatorNet = def.IndicatorNet
 		c.state.IndicatorStatus = def.IndicatorStatus
+		cpu, mem, netV, msg := c.state.IndicatorCPU, c.state.IndicatorMem, c.state.IndicatorNet, c.state.IndicatorStatus
 		c.mu.Unlock()
-		_ = c.Engine.Reload(c.Session.ID)
+		c.syncIndicatorMetrics(cpu, mem, netV, msg)
 
 	// 12. /animations — toggle reduced motion
 	case "anim-toggle-reduced":
@@ -649,9 +702,19 @@ func (c *ShowcaseController) handleControlEdit(domID string, state fyrebridge.Co
 	// /collections
 	case "coll-list":
 		if len(state.Selection) > 0 {
+			sel := state.Selection[0]
 			c.mu.Lock()
-			c.state.SelectedListItem = state.Selection[0]
+			c.state.SelectedListItem = sel
 			c.mu.Unlock()
+			if card := c.Session.Store.FindByAttrID("coll-list-card"); card != nil {
+				_, _ = c.Host.EmitOps(c.Session.ID, []fyrebridge.RenderOp{
+					fyrebridge.SetAttributeOp{
+						NodeID: card.ID,
+						Name:   "title",
+						Value:  fmt.Sprintf("Selectable List (selected: %s)", sel),
+					},
+				})
+			}
 		}
 	case "coll-tabs":
 		if len(state.Selection) > 0 {
@@ -786,6 +849,46 @@ func (c *ShowcaseController) resetCounter() {
 	_ = c.Engine.Reload(c.Session.ID)
 }
 
+func (c *ShowcaseController) syncIndicatorMetrics(cpu, mem, netV float64, status string) {
+	if c.Session == nil {
+		return
+	}
+	minV, maxV := 0.0, 100.0
+	overall := (cpu + mem + netV) / 3.0
+	var ops []fyrebridge.RenderOp
+
+	addGaugeOps := func(id string, val float64) {
+		if el := c.Session.Store.FindByAttrID(id); el != nil {
+			ops = append(ops,
+				fyrebridge.SetControlStateOp{
+					NodeID: el.ID,
+					State:  fyrebridge.NumberControlState(val, &minV, &maxV, nil),
+				},
+				fyrebridge.SetAttributeOp{
+					NodeID: el.ID,
+					Name:   "value",
+					Value:  fmt.Sprintf("%g", val),
+				},
+			)
+		}
+	}
+	addGaugeOps("ind-cpu", cpu)
+	addGaugeOps("ind-mem", mem)
+	addGaugeOps("ind-net", netV)
+	addGaugeOps("ind-overall", overall)
+
+	if el := c.Session.Store.FindByAttrID("ind-live-status"); el != nil {
+		if tid := firstTextChildID(el); tid != 0 {
+			ops = append(ops, fyrebridge.SetTextOp{NodeID: tid, Text: status})
+		}
+	}
+	if len(ops) > 0 {
+		_, _ = c.Host.EmitOps(c.Session.ID, ops)
+	} else {
+		_ = c.Engine.Reload(c.Session.ID)
+	}
+}
+
 func (c *ShowcaseController) syncVSSCardClasses() {
 	c.mu.Lock()
 	compact := c.state.VSSCompact
@@ -811,6 +914,14 @@ func (c *ShowcaseController) syncVSSCardClasses() {
 			Name:   "class",
 			Value:  strings.Join(classes, " "),
 		})
+	}
+	if titleEl := c.Session.Store.FindByAttrID("vss-card-title"); titleEl != nil {
+		if tid := firstTextChildID(titleEl); tid != 0 {
+			ops = append(ops, fyrebridge.SetTextOp{
+				NodeID: tid,
+				Text:   fmt.Sprintf("Nested & Layered Card (%s)", vssCardModeLabel(compact, highlight, reset)),
+			})
+		}
 	}
 	if btn := c.Session.Store.FindByAttrID("vss-toggle-compact"); btn != nil {
 		if tid := firstTextChildID(btn); tid != 0 {

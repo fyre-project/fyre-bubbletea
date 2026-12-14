@@ -28,6 +28,8 @@ type ShowcaseState struct {
 	ControlAlertsEnabled bool
 	ControlCompactMode   bool
 	ControlRadioPlan     string
+	ControlLastButton    string
+	ControlButtonClicks  int
 	LastDialogResult     string
 
 	// /forms
@@ -95,6 +97,7 @@ func DefaultShowcaseState() *ShowcaseState {
 		ControlAlertsEnabled: true,
 		ControlCompactMode:   false,
 		ControlRadioPlan:     "pro",
+		ControlLastButton:    "Press or click any button variant above",
 		LastDialogResult:     "No dialog triggered yet",
 		FormName:             "Ada Lovelace",
 		FormEmail:            "ada@fyre.dev",
@@ -256,6 +259,22 @@ func RenderTerminalNativeVML(_ *ShowcaseState, p fyrebridge.ClientProfile) strin
 	)
 }
 
+func vssCardModeLabel(compact, highlight, reset bool) string {
+	if reset {
+		return "reset; (ASCII border)"
+	}
+	if highlight && compact {
+		return "Compact + Highlight"
+	}
+	if highlight {
+		return "Highlighted (double border)"
+	}
+	if compact {
+		return "Compact (normal border)"
+	}
+	return "Default"
+}
+
 // RenderVSSVML builds screen 3: /vss.
 func RenderVSSVML(st *ShowcaseState, p fyrebridge.ClientProfile) string {
 	cardClasses := []string{"vss-card"}
@@ -268,16 +287,7 @@ func RenderVSSVML(st *ShowcaseState, p fyrebridge.ClientProfile) string {
 	if st.VSSReset {
 		cardClasses = append(cardClasses, "vss-reset-demo")
 	}
-	modeLabel := "Default"
-	if st.VSSReset {
-		modeLabel = "reset; (ASCII border)"
-	} else if st.VSSHighlight && st.VSSCompact {
-		modeLabel = "Compact + Highlight"
-	} else if st.VSSHighlight {
-		modeLabel = "Highlighted (double border)"
-	} else if st.VSSCompact {
-		modeLabel = "Compact (normal border)"
-	}
+	modeLabel := vssCardModeLabel(st.VSSCompact, st.VSSHighlight, st.VSSReset)
 
 	responsiveMsg := "@media (min-cols: 90) ACTIVE — wide multi-column styling"
 	if p.Cols < 90 {
@@ -313,7 +323,7 @@ func RenderVSSVML(st *ShowcaseState, p fyrebridge.ClientProfile) string {
       </HStack>
       <HStack split="true" spacing="2">
         <Box id="vss-preview-card" class="%s">
-          <Text class="vss-card-title">Nested &amp; Layered Card (%s)</Text>
+          <Text id="vss-card-title" class="vss-card-title">Nested &amp; Layered Card (%s)</Text>
           <Text class="vss-note">Styled via @import tokens.vss, @layer base/components/utilities, &amp; nesting, and var(--accent).</Text>
           <Text id="vss-supports-label" class="vss-supports-probe">@supports (Border("rounded")) and (element(Card)): MATCHED</Text>
         </Box>
@@ -392,14 +402,17 @@ func RenderControlsVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string {
   <body>
     <VStack spacing="1">
       <Card title="Button Variants (Tab to focus · Enter to activate)">
-        <HStack spacing="1">
-          <Button id="ctrl-btn-primary" variant="primary">Primary</Button>
-          <Button id="ctrl-btn-secondary" variant="secondary">Secondary</Button>
-          <Button id="ctrl-btn-tonal" variant="tonal">Tonal</Button>
-          <Button id="ctrl-btn-outlined" variant="outlined">Outlined</Button>
-          <Button id="ctrl-btn-danger" variant="danger">Danger</Button>
-          <Button id="ctrl-btn-ghost" variant="ghost">Ghost</Button>
-        </HStack>
+        <VStack spacing="1">
+          <HStack spacing="1">
+            <Button id="ctrl-btn-primary" variant="primary">Primary</Button>
+            <Button id="ctrl-btn-secondary" variant="secondary">Secondary</Button>
+            <Button id="ctrl-btn-tonal" variant="tonal">Tonal</Button>
+            <Button id="ctrl-btn-outlined" variant="outlined">Outlined</Button>
+            <Button id="ctrl-btn-danger" variant="danger">Danger</Button>
+            <Button id="ctrl-btn-ghost" variant="ghost">Ghost</Button>
+          </HStack>
+          <Text id="ctrl-btn-status" variant="info">%s</Text>
+        </VStack>
       </Card>
       <HStack split="true" spacing="2">
         <Card title="Toggles &amp; RadioGroup">
@@ -429,6 +442,7 @@ func RenderControlsVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string {
     </VStack>
   </body>
 </vml>`,
+		xmlEsc(st.ControlLastButton),
 		boolStr(st.ControlAlertsEnabled),
 		boolStr(st.ControlCompactMode),
 		xmlEsc(st.ControlRadioPlan),
@@ -549,7 +563,7 @@ func RenderCollectionsVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string 
         </Table>
       </Card>
       <HStack split="true" spacing="2">
-        <Card title="Selectable List (selected: %s)">
+        <Card id="coll-list-card" title="Selectable List (selected: %s)">
           <List id="coll-list" selection="%s">
             <ListItem id="li-bt" value="bubbletea" subtitle="Go + Lip Gloss v2" meta="ACTIVE">Fyre Bubble Tea</ListItem>
             <ListItem id="li-swift" value="swiftui" subtitle="iOS / macOS native" meta="NATIVE">Fyre SwiftUI</ListItem>

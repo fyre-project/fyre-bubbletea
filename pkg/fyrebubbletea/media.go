@@ -18,10 +18,19 @@ import (
 	"sync"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"dev.fyre.bubbletea/pkg/fyrebridge"
 )
+
+// ImageLoadedMsg is delivered via ImageCache.WaitImageLoadedCmd() / FetchAsyncCmd()
+// whenever a background `<AsyncImage>` fetch finishes, allowing standalone Bubble Tea
+// programs without a tick timer to repaint immediately upon image arrival.
+type ImageLoadedMsg struct {
+	URL string
+	Err error
+}
 
 // ImageFetcher retrieves raw image bytes for an HTTP/HTTPS URL (injectable for tests).
 type ImageFetcher func(ctx context.Context, rawURL string) ([]byte, error)
@@ -43,6 +52,10 @@ type ImageCache struct {
 	order        *list.List
 	inFlight     map[string]bool
 	fetcher      ImageFetcher
+	notifyCh     chan ImageLoadedMsg
+	doneCh       chan struct{}
+	closeOnce    sync.Once
+	onLoaded     func(ImageLoadedMsg)
 }
 
 // NewImageCache creates an ImageCache bounded by maxEntries (default 64) and
@@ -61,6 +74,63 @@ func NewImageCache(maxEntries, maxBytes int) *ImageCache {
 		order:      list.New(),
 		inFlight:   make(map[string]bool),
 		fetcher:    defaultHTTPImageFetcher,
+		notifyCh:   make(chan ImageLoadedMsg, 64),
+		doneCh:     make(chan struct{}),
+	}
+}
+
+// Close releases any goroutines blocked on WaitImageLoadedCmd. Safe to call multiple times.
+func (c *ImageCache) Close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		if c.doneCh != nil {
+			close(c.doneCh)
+		}
+	})
+}
+
+// SetOnLoaded registers an optional callback invoked whenever a background
+// StartAsyncFetch completes (useful for custom event loops or tests).
+func (c *ImageCache) SetOnLoaded(fn func(ImageLoadedMsg)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onLoaded = fn
+	c.mu.Unlock()
+}
+
+// WaitImageLoadedCmd returns a Bubble Tea v2 command that waits for the next
+// background AsyncImage fetch completion (or cache Close) and emits ImageLoadedMsg.
+func (c *ImageCache) WaitImageLoadedCmd() tea.Cmd {
+	if c == nil || c.notifyCh == nil {
+		return nil
+	}
+	ch := c.notifyCh
+	done := c.doneCh
+	return func() tea.Msg {
+		select {
+		case msg := <-ch:
+			return msg
+		case <-done:
+			return nil
+		}
+	}
+}
+
+// FetchAsyncCmd returns a one-shot Bubble Tea v2 command that fetches rawURL in
+// the background and returns ImageLoadedMsg when complete.
+func (c *ImageCache) FetchAsyncCmd(rawURL string) tea.Cmd {
+	if c == nil || rawURL == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		_, err := c.FetchSync(ctx, rawURL)
+		return ImageLoadedMsg{URL: rawURL, Err: err}
 	}
 }
 
@@ -176,7 +246,8 @@ func (c *ImageCache) FetchSync(ctx context.Context, rawURL string) (image.Image,
 	return img, nil
 }
 
-// StartAsyncFetch launches a deduplicated background fetch for rawURL if not cached.
+// StartAsyncFetch launches a deduplicated background fetch for rawURL if not cached,
+// signaling WaitImageLoadedCmd() and any registered SetOnLoaded callback on completion.
 func (c *ImageCache) StartAsyncFetch(rawURL string) {
 	if c == nil || rawURL == "" {
 		return
@@ -192,10 +263,23 @@ func (c *ImageCache) StartAsyncFetch(rawURL string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		_, _ = c.FetchSync(ctx, rawURL)
+		_, err := c.FetchSync(ctx, rawURL)
 		c.mu.Lock()
 		delete(c.inFlight, rawURL)
+		cb := c.onLoaded
+		ch := c.notifyCh
 		c.mu.Unlock()
+
+		msg := ImageLoadedMsg{URL: rawURL, Err: err}
+		if ch != nil {
+			select {
+			case ch <- msg:
+			default:
+			}
+		}
+		if cb != nil {
+			cb(msg)
+		}
 	}()
 }
 
@@ -560,32 +644,42 @@ type numericTransitionState struct {
 // animation ticks, snapping immediately when `Profile.ReducedMotion` is enabled.
 type NumericTransitionTracker struct {
 	mu     sync.Mutex
-	states map[fyrebridge.NodeID]*numericTransitionState
+	states map[string]*numericTransitionState
 }
 
 // NewNumericTransitionTracker creates a new NumericTransitionTracker.
 func NewNumericTransitionTracker() *NumericTransitionTracker {
 	return &NumericTransitionTracker{
-		states: make(map[fyrebridge.NodeID]*numericTransitionState),
+		states: make(map[string]*numericTransitionState),
 	}
 }
 
 // Step advances nodeID's displayed value toward target at tick. When reducedMotion
 // is true, returns target immediately.
 func (t *NumericTransitionTracker) Step(nodeID fyrebridge.NodeID, target float64, tick int, reducedMotion bool) float64 {
-	if t == nil || nodeID == 0 || reducedMotion {
-		if t != nil && nodeID != 0 {
+	if nodeID == 0 {
+		return target
+	}
+	return t.StepKey(fmt.Sprintf("node:%d", nodeID), target, tick, reducedMotion)
+}
+
+// StepKey advances key's displayed value toward target at tick (using stable DOM
+// `id` keys so transitions survive full reloads). When reducedMotion is true,
+// snaps immediately to target.
+func (t *NumericTransitionTracker) StepKey(key string, target float64, tick int, reducedMotion bool) float64 {
+	if t == nil || key == "" || reducedMotion {
+		if t != nil && key != "" {
 			t.mu.Lock()
-			t.states[nodeID] = &numericTransitionState{current: target, target: target, lastTick: tick, hasValue: true}
+			t.states[key] = &numericTransitionState{current: target, target: target, lastTick: tick, hasValue: true}
 			t.mu.Unlock()
 		}
 		return target
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	st, ok := t.states[nodeID]
+	st, ok := t.states[key]
 	if !ok || !st.hasValue {
-		t.states[nodeID] = &numericTransitionState{current: target, target: target, lastTick: tick, hasValue: true}
+		t.states[key] = &numericTransitionState{current: target, target: target, lastTick: tick, hasValue: true}
 		return target
 	}
 	st.target = target
@@ -605,13 +699,28 @@ func (t *NumericTransitionTracker) Step(nodeID fyrebridge.NodeID, target float64
 	return st.current
 }
 
+// transitionKeyForNode prefers a stable DOM `id` attribute over transient NodeID
+// so smooth animations persist even across full document reloads.
+func transitionKeyForNode(node *fyrebridge.SubtreeNode) string {
+	if node == nil {
+		return ""
+	}
+	if domID, ok := node.Attr("id"); ok && strings.TrimSpace(domID) != "" {
+		return "id:" + strings.TrimSpace(domID)
+	}
+	if node.ID != 0 {
+		return fmt.Sprintf("node:%d", node.ID)
+	}
+	return ""
+}
+
 // Reset clears all tracked transitions.
 func (t *NumericTransitionTracker) Reset() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.states = make(map[fyrebridge.NodeID]*numericTransitionState)
+	t.states = make(map[string]*numericTransitionState)
 	t.mu.Unlock()
 }
 

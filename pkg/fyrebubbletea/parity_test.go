@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -151,21 +152,25 @@ func TestBuiltInAndCustomCapabilitiesEndToEnd(t *testing.T) {
 		t.Fatalf("expected OSC-9, OSC-777, and OSC-99 sequences, got %q", rawNotifs)
 	}
 
-	// 2d. TUIFilePicker (using temp directory)
+	// 2d. TUIFilePicker (canonical `fyre.filePicker` AND legacy `"file-picker"` alias!)
 	tmpDir := t.TempDir()
 	sampleFile := filepath.Join(tmpDir, "demo.vml")
 	if err := os.WriteFile(sampleFile, []byte("<vml/>"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	listPayload, _ := json.Marshal(map[string]string{"dir": tmpDir})
+	canonRes, err := host.InvokeCapability(FilePickerCapabilityID, "list", string(listPayload))
+	if err != nil || !strings.Contains(canonRes, "demo.vml") {
+		t.Fatalf("fyre.filePicker list = %q, err = %v", canonRes, err)
+	}
 	listRes, err := host.InvokeCapability("file-picker", "list", string(listPayload))
 	if err != nil || !strings.Contains(listRes, "demo.vml") {
-		t.Fatalf("file-picker list = %q, err = %v", listRes, err)
+		t.Fatalf("file-picker alias list = %q, err = %v", listRes, err)
 	}
 	selPayload, _ := json.Marshal(map[string]string{"path": sampleFile})
-	selRes, err := host.InvokeCapability("file-picker", "select", string(selPayload))
+	selRes, err := host.InvokeCapability(FilePickerCapabilityID, "select", string(selPayload))
 	if err != nil || !strings.Contains(selRes, "demo.vml") || eng.FilePicker().SelectedPath() != sampleFile {
-		t.Fatalf("file-picker select = %q, selected = %q, err = %v", selRes, eng.FilePicker().SelectedPath(), err)
+		t.Fatalf("fyre.filePicker select = %q, selected = %q, err = %v", selRes, eng.FilePicker().SelectedPath(), err)
 	}
 	if view := eng.FilePicker().View(); !strings.Contains(view, "demo.vml") {
 		t.Fatalf("file-picker View missing demo.vml:\n%s", view)
@@ -802,9 +807,12 @@ func TestPresentationFrozenSnapshotsReachabilityMediaARIAGeometryAndDevTools(t *
 	if len(ariaRes.LiveAnnouncements) != 1 || ariaRes.LiveAnnouncements[0].Text != "Deployment Succeeded" || ariaRes.LiveAnnouncements[0].Politeness != "assertive" {
 		t.Fatalf("unexpected LiveAnnouncements: %+v", ariaRes.LiveAnnouncements)
 	}
-	// Highlight overlay badge appears for highlighted node!
+	// Highlight overlay badge AND original highlighted widget content ("Confirm") MUST BOTH remain visible!
 	if !strings.Contains(ariaPlain, "<Button>#btn-ok") {
 		t.Fatalf("expected NodeHighlightOverlay badge <Button>#btn-ok:\n%s", ariaPlain)
+	}
+	if !strings.Contains(ariaPlain, "Confirm") {
+		t.Fatalf("NodeHighlightOverlay erased highlighted widget content ('Confirm' missing):\n%s", ariaPlain)
 	}
 	// GeometrySnapshot synced live!
 	if box, ok := sess.Geometry.LayoutBox(btnOK.ID); !ok || box.Width <= 0 || box.Height <= 0 {
@@ -894,6 +902,208 @@ func TestPresentationFrozenSnapshotsReachabilityMediaARIAGeometryAndDevTools(t *
 	mcpCallResp.Body.Close()
 	if mcpCallResp.StatusCode != http.StatusOK || !strings.Contains(string(mcpCallBody), "bubbletea") {
 		t.Fatalf("POST /mcp tools/call status=%d body=%s", mcpCallResp.StatusCode, string(mcpCallBody))
+	}
+}
+
+// 8. Regression tests for P0-2 (Engine.Close clears cgo hooks & breaks GC root cycle),
+// P0-4 (NodeHighlightOverlay preserves nested widget content), P1 (<TextField> + cursor editing +
+// ImageLoadedMsg wake-up + TUIFilePicker modal).
+func TestEngineCloseReleasesCgoHooksAndAllowsGC(t *testing.T) {
+	baseHandles := fyrebridge.ActiveCgoHandles()
+	host := fyrebridge.NewLocalVMLMockHost()
+	hostOnlyHandles := fyrebridge.ActiveCgoHandles()
+
+	collected := make(chan struct{})
+	func() {
+		eng := NewEngine(host, fyrebridge.DefaultClientProfile())
+		runtime.SetFinalizer(eng, func(*Engine) {
+			close(collected)
+		})
+		if got := fyrebridge.ActiveCgoHandles(); got <= hostOnlyHandles {
+			t.Fatalf("expected Engine to register cgo hook handles (hostOnly=%d active=%d)", hostOnlyHandles, got)
+		}
+		// While engine is open, capability hook routes through Engine cleanly.
+		res, err := host.InvokeCapability("clipboard", "read", `{}`)
+		if err != nil || !strings.Contains(res, `"text"`) {
+			t.Fatalf("expected capability hook active before Close, got res=%q err=%v", res, err)
+		}
+		eng.Close()
+
+		// Immediately after Engine.Close(), ALL Engine cgo handles must be freed!
+		if got := fyrebridge.ActiveCgoHandles(); got != hostOnlyHandles {
+			t.Fatalf("Engine.Close() leaked cgo handles: got %d, want %d", got, hostOnlyHandles)
+		}
+		// Capability hook must be detached from Host!
+		resAfter, _ := host.InvokeCapability("clipboard", "read", `{}`)
+		if strings.Contains(resAfter, `"text"`) {
+			t.Fatalf("expected Engine.Close() to clear capability hook on Host, still got %q", resAfter)
+		}
+	}()
+
+	// Prove no cgo.Handle -> Engine -> Host GC root cycle prevents Engine collection!
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		select {
+		case <-collected:
+			runtime.KeepAlive(host)
+			host.Close()
+			if got := fyrebridge.ActiveCgoHandles(); got != baseHandles {
+				t.Fatalf("host.Close() leaked cgo handles: got %d, want %d", got, baseHandles)
+			}
+			return
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	runtime.KeepAlive(host)
+	host.Close()
+	t.Fatalf("Engine was not garbage-collected after Close() — cgo.Handle GC root cycle still alive!")
+}
+
+func TestNodeHighlightOverlayPreservesNestedWidgetContent(t *testing.T) {
+	host, eng := newParityEngine(t)
+	host.RegisterStaticRoute("/nested", `<!doctype bubbletea+vml><vml><body>
+		<Card title="Action Panel">
+			<VStack spacing="1">
+				<Text>Review details before continuing.</Text>
+				<Button id="nested-confirm" variant="primary">Confirm</Button>
+			</VStack>
+		</Card>
+	</body></vml>`)
+	sess, err := eng.CreateTab("/nested")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	btn := sess.Store.FindByAttrID("nested-confirm")
+	if btn == nil {
+		t.Fatalf("nested-confirm not found")
+	}
+	sess.SetHighlightedNodeID(btn.ID)
+	res := RenderSession(eng, sess, 80, 20, 0)
+	plain := ansi.Strip(res.Content)
+
+	if !strings.Contains(plain, "<Button>#nested-confirm") {
+		t.Fatalf("expected highlight badge <Button>#nested-confirm:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Confirm") {
+		t.Fatalf("NodeHighlightOverlay erased nested button label 'Confirm':\n%s", plain)
+	}
+	if !strings.Contains(plain, "└") || !strings.Contains(plain, "┘") {
+		t.Fatalf("expected perimeter border around highlighted nested button:\n%s", plain)
+	}
+}
+
+func TestTextFieldCursorEditingAndAsyncImageWakeupAndFilePickerModal(t *testing.T) {
+	host, eng := newParityEngine(t)
+
+	// 1. <TextField> + real cursor index (Left/Right/Delete/Home/End/Insert/Backspace)
+	host.RegisterStaticRoute("/edit", `<!doctype bubbletea+vml><vml><body>
+		<VStack spacing="1">
+			<TextField id="tf-name" label="Field" value="abcd"/>
+			<TextArea id="ta-notes" label="Notes" rows="3" value="line1"/>
+		</VStack>
+	</body></vml>`)
+	sess, err := eng.CreateTab("/edit")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	tf := sess.Store.FindByAttrID("tf-name")
+	if tf == nil {
+		t.Fatalf("tf-name not found")
+	}
+	eng.SetFocus(sess.ID, tf.ID)
+	if !eng.IsFocusedTextInput(sess.ID) {
+		t.Fatalf("expected IsFocusedTextInput == true for <TextField>")
+	}
+	resTF := RenderSession(eng, sess, 70, 20, 0)
+	if len(resTF.Diagnostics) != 0 {
+		t.Fatalf("<TextField> produced diagnostics: %+v", resTF.Diagnostics)
+	}
+	if !strings.Contains(ansi.Strip(resTF.Content), "abcd") {
+		t.Fatalf("<TextField> value missing:\n%s", ansi.Strip(resTF.Content))
+	}
+
+	// Move cursor left twice (pos 4 -> 2), insert "X" -> "abXcd", delete -> "abXd", home + ">" -> ">abXd", end + "!" -> ">abXd!"
+	_, _ = eng.EditFocusedText(sess.ID, "left", "")
+	_, _ = eng.EditFocusedText(sess.ID, "left", "")
+	_, _ = eng.EditFocusedText(sess.ID, "insert", "X")
+	_, _ = eng.EditFocusedText(sess.ID, "delete", "")
+	_, _ = eng.EditFocusedText(sess.ID, "home", "")
+	_, _ = eng.EditFocusedText(sess.ID, "insert", ">")
+	_, _ = eng.EditFocusedText(sess.ID, "end", "")
+	_, _ = eng.EditFocusedText(sess.ID, "insert", "!")
+
+	gotTF := sess.Store.Node(tf.ID).ControlState.Text
+	if gotTF != ">abXd!" {
+		t.Fatalf("<TextField> after cursor edits = %q, want \">abXd!\"", gotTF)
+	}
+
+	// 2. AsyncImage WaitImageLoadedCmd wake-up without any tick timer!
+	pngBytes := MakeDemoGradientPNGBytes(12, 6)
+	eng.ImageCache.SetFetcher(func(_ context.Context, rawURL string) ([]byte, error) {
+		return pngBytes, nil
+	})
+	wakeCh := make(chan tea.Msg, 1)
+	waitCmd := eng.WaitImageLoadedCmd()
+	go func() {
+		wakeCh <- waitCmd()
+	}()
+
+	host.RegisterStaticRoute("/img", `<!doctype bubbletea+vml><vml><body><AsyncImage id="ai" src="https://assets.fyre.dev/wake.png" alt="Wake" width="12" height="3"/></body></vml>`)
+	_ = eng.Navigate(sess.ID, "/img")
+	first := RenderSession(eng, sess, 60, 12, 0)
+	if !strings.Contains(ansi.Strip(first.Content), "Loading") {
+		t.Fatalf("expected Loading placeholder on first async render:\n%s", ansi.Strip(first.Content))
+	}
+	select {
+	case msg := <-wakeCh:
+		loaded, ok := msg.(ImageLoadedMsg)
+		if !ok || loaded.URL != "https://assets.fyre.dev/wake.png" || loaded.Err != nil {
+			t.Fatalf("unexpected ImageLoadedMsg: %#v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ImageLoadedMsg wake-up command")
+	}
+	second := RenderSession(eng, sess, 60, 12, 0)
+	if !strings.Contains(second.Content, "▀") {
+		t.Fatalf("expected decoded halfblock image after ImageLoadedMsg repaint")
+	}
+
+	// 3. TUIFilePicker modal rendering & ClickHit selection!
+	tmpDir := t.TempDir()
+	targetPath := filepath.Join(tmpDir, "notes.vml")
+	if err := os.WriteFile(targetPath, []byte("<vml/>"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	openPayload, _ := json.Marshal(map[string]any{"dir": tmpDir, "title": "Pick VML"})
+	if _, err := eng.InvokeCapability(FilePickerCapabilityID, "open", string(openPayload)); err != nil {
+		t.Fatalf("InvokeCapability(fyre.filePicker, open): %v", err)
+	}
+	fpRes := RenderSession(eng, sess, 70, 18, 0)
+	if !fpRes.HasFilePicker {
+		t.Fatalf("expected HasFilePicker == true when file picker modal is open")
+	}
+	if !strings.Contains(ansi.Strip(fpRes.Content), "notes.vml") {
+		t.Fatalf("expected notes.vml in rendered file picker modal:\n%s", ansi.Strip(fpRes.Content))
+	}
+	var itemHit HitRect
+	foundItem := false
+	for _, h := range fpRes.HitRects {
+		if h.Kind == "filepicker-item" {
+			itemHit, foundItem = h, true
+			break
+		}
+	}
+	if !foundItem {
+		t.Fatalf("expected filepicker-item HitRect, got %+v", fpRes.HitRects)
+	}
+	if err := eng.ClickHit(sess.ID, itemHit, 1); err != nil {
+		t.Fatalf("ClickHit(filepicker-item): %v", err)
+	}
+	if eng.FilePicker().IsOpen() || eng.FilePicker().SelectedPath() != targetPath {
+		t.Fatalf("expected modal closed & selected=%q, got open=%v selected=%q",
+			targetPath, eng.FilePicker().IsOpen(), eng.FilePicker().SelectedPath())
 	}
 }
 

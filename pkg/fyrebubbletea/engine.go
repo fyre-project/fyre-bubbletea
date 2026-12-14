@@ -3,12 +3,14 @@ package fyrebubbletea
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"dev.fyre.bubbletea/pkg/fyrebridge"
@@ -45,12 +47,14 @@ type TabSession struct {
 	historyURLs       []string
 	activeDialog      *fyrebridge.DialogRequest
 	dialogPromptValue string
+	dialogSelectedBtn int // 0=OK, 1=Cancel
 	scrollOffset      int
 	focusableIDs      []fyrebridge.NodeID
 	focusedNodeID     fyrebridge.NodeID
 	hoveredNodeID     fyrebridge.NodeID
 	highlightedNodeID fyrebridge.NodeID
 	selectedRows      map[fyrebridge.NodeID]int
+	textCursors       map[fyrebridge.NodeID]int
 	overlayActions    map[fyrebridge.NodeID]string
 	activeOverlayTier fyrebridge.LifecycleTemplateTier
 	liveAnnouncements []LiveAnnouncement
@@ -71,6 +75,7 @@ func newTabSession(id fyrebridge.TabID) *TabSession {
 		FrozenSnapshots: NewFrozenSnapshotCache(FrozenSnapshotCapacity),
 		Transitions:     NewNumericTransitionTracker(),
 		selectedRows:    make(map[fyrebridge.NodeID]int),
+		textCursors:     make(map[fyrebridge.NodeID]int),
 		overlayActions:  make(map[fyrebridge.NodeID]string),
 		connectionState: fyrebridge.ConnectionState{
 			Kind: fyrebridge.ConnectionLaunch,
@@ -155,6 +160,70 @@ func (s *TabSession) SetDialogPromptValue(v string) {
 	s.mu.Lock()
 	s.dialogPromptValue = v
 	s.mu.Unlock()
+}
+
+// DialogSelectedButton returns the currently focused dialog action button (0=OK, 1=Cancel).
+func (s *TabSession) DialogSelectedButton() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dialogSelectedBtn
+}
+
+// SetDialogSelectedButton selects the active dialog action button (0=OK, 1=Cancel).
+func (s *TabSession) SetDialogSelectedButton(idx int) {
+	if idx < 0 {
+		idx = 0
+	}
+	if idx > 1 {
+		idx = 1
+	}
+	s.mu.Lock()
+	s.dialogSelectedBtn = idx
+	s.mu.Unlock()
+}
+
+// TextCursor returns the current rune cursor position for nodeID clamped to [0, textLen].
+// If no explicit cursor has been set for nodeID yet, defaults to textLen (end of text).
+func (s *TabSession) TextCursor(nodeID fyrebridge.NodeID, textLen int) int {
+	if textLen < 0 {
+		textLen = 0
+	}
+	s.mu.RLock()
+	pos, ok := s.textCursors[nodeID]
+	s.mu.RUnlock()
+	if !ok {
+		return textLen
+	}
+	if pos < 0 {
+		return 0
+	}
+	if pos > textLen {
+		return textLen
+	}
+	return pos
+}
+
+// SetTextCursor stores the rune cursor position for nodeID.
+func (s *TabSession) SetTextCursor(nodeID fyrebridge.NodeID, pos int) {
+	if pos < 0 {
+		pos = 0
+	}
+	s.mu.Lock()
+	if s.textCursors == nil {
+		s.textCursors = make(map[fyrebridge.NodeID]int)
+	}
+	s.textCursors[nodeID] = pos
+	s.mu.Unlock()
+}
+
+func (s *TabSession) snapshotTextCursors() map[fyrebridge.NodeID]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := make(map[fyrebridge.NodeID]int, len(s.textCursors))
+	for k, v := range s.textCursors {
+		cp[k] = v
+	}
+	return cp
 }
 
 // ScrollOffset returns the vertical scroll line offset of the tab viewport.
@@ -459,6 +528,8 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 		for _, capImpl := range builtins {
 			_ = host.RegisterCapabilityID(capImpl.ID())
 		}
+		// Register legacy alias for backwards compatibility with callers invoking "file-picker".
+		_ = host.RegisterCapabilityID(FilePickerLegacyAliasID)
 		host.SetCapabilityHook(e.dispatchCapabilityHook)
 		host.SetNativeFunctionHook(e.dispatchNativeFunctionHook)
 
@@ -487,14 +558,37 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 	return e
 }
 
-// Close stops background monitors/DevTools, releases tab GeometrySnapshots,
-// and detaches all host event subscriptions.
+// Close stops background monitors/DevTools, releases cgo hook handles and
+// GC root cycles, releases tab GeometrySnapshots, and detaches host listeners.
 func (e *Engine) Close() {
+	if e == nil {
+		return
+	}
 	if e.Reachability != nil {
 		e.Reachability.Stop()
+		e.Reachability.detach()
 	}
 	if e.DevTools != nil {
 		e.DevTools.Stop()
+		e.DevTools.detach()
+	}
+	if e.ImageCache != nil {
+		e.ImageCache.Close()
+	}
+	if e.Elements != nil {
+		e.Elements.setOnChanged(nil)
+	}
+	if e.Modifiers != nil {
+		e.Modifiers.setOnChanged(nil)
+	}
+
+	// Explicitly clear cgo callback hooks on Host BEFORE detaching listeners or
+	// closing tabs so cgo.Handle -> Engine -> LocalVMLMockHost GC root cycles
+	// are broken immediately.
+	if e.Host != nil {
+		e.Host.SetCapabilityHook(nil)
+		e.Host.SetNativeFunctionHook(nil)
+		_ = e.Host.SetDialectCapabilities(nil)
 	}
 
 	e.mu.Lock()
@@ -517,6 +611,33 @@ func (e *Engine) Close() {
 	for _, s := range tabs {
 		s.close()
 	}
+}
+
+// SetTerminalWriter configures w as the output writer for built-in terminal
+// escape capabilities (OSC52Clipboard, BellHaptics, and OSCNotifications).
+func (e *Engine) SetTerminalWriter(w io.Writer) {
+	if e == nil {
+		return
+	}
+	if clip := e.Clipboard(); clip != nil {
+		clip.SetWriter(w)
+	}
+	if hap := e.Haptics(); hap != nil {
+		hap.SetWriter(w)
+	}
+	if notif := e.Notifications(); notif != nil {
+		notif.SetWriter(w)
+	}
+}
+
+// WaitImageLoadedCmd returns a Bubble Tea v2 command that wakes up whenever a
+// background `<AsyncImage>` fetch finishes, allowing standalone apps without a
+// tick timer to repaint immediately on image arrival.
+func (e *Engine) WaitImageLoadedCmd() tea.Cmd {
+	if e == nil || e.ImageCache == nil {
+		return nil
+	}
+	return e.ImageCache.WaitImageLoadedCmd()
 }
 
 // Diagnostics returns the engine's deduplicated 1024-key FYRE-* diagnostic sink.
@@ -565,24 +686,49 @@ func (e *Engine) UnregisterCapability(id string) error {
 	if id == "" {
 		return fyrebridge.ErrInvalidArgument
 	}
+	canon := canonicalCapabilityID(id)
 	e.mu.Lock()
 	delete(e.capabilities, id)
+	delete(e.capabilities, canon)
 	e.mu.Unlock()
 
 	if e.Host != nil {
 		if err := e.Host.UnregisterCapabilityID(id); err != nil {
 			return err
 		}
+		if canon != id {
+			_ = e.Host.UnregisterCapabilityID(canon)
+		}
+		if canon == FilePickerCapabilityID {
+			_ = e.Host.UnregisterCapabilityID(FilePickerLegacyAliasID)
+		}
 	}
 	return e.SyncDialectManifest()
 }
 
-// Capability returns the registered Capability for id.
+func canonicalCapabilityID(id string) string {
+	switch strings.TrimSpace(id) {
+	case FilePickerLegacyAliasID, "file_picker":
+		return FilePickerCapabilityID
+	default:
+		return strings.TrimSpace(id)
+	}
+}
+
+// Capability returns the registered Capability for id (resolving legacy aliases
+// such as "file-picker" -> "fyre.filePicker").
 func (e *Engine) Capability(id string) (Capability, bool) {
+	key := strings.TrimSpace(id)
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	c, ok := e.capabilities[strings.TrimSpace(id)]
-	return c, ok
+	if c, ok := e.capabilities[key]; ok {
+		return c, true
+	}
+	if canon := canonicalCapabilityID(key); canon != key {
+		c, ok := e.capabilities[canon]
+		return c, ok
+	}
+	return nil, false
 }
 
 // Clipboard returns the registered OSC52Clipboard capability if present.
@@ -617,7 +763,7 @@ func (e *Engine) Notifications() *OSCNotifications {
 
 // FilePicker returns the registered TUIFilePicker capability if present.
 func (e *Engine) FilePicker() *TUIFilePicker {
-	if c, ok := e.Capability("file-picker"); ok {
+	if c, ok := e.Capability(FilePickerCapabilityID); ok {
 		if fp, ok := c.(*TUIFilePicker); ok {
 			return fp
 		}
@@ -1407,6 +1553,7 @@ func (e *Engine) RespondDialog(tabID fyrebridge.TabID, accepted bool, value stri
 	s.mu.Lock()
 	s.activeDialog = nil
 	s.dialogPromptValue = ""
+	s.dialogSelectedBtn = 0
 	s.mu.Unlock()
 
 	if e.Host == nil {
@@ -1523,6 +1670,32 @@ func (e *Engine) ClickHit(tabID fyrebridge.TabID, hit HitRect, relX int) error {
 	}
 
 	switch hit.Kind {
+	case "filepicker-up":
+		if fp := e.FilePicker(); fp != nil {
+			return fp.ParentDir()
+		}
+		return nil
+
+	case "filepicker-item":
+		if fp := e.FilePicker(); fp != nil && hit.RowIndex >= 0 {
+			_, _, err := fp.SelectIndex(hit.RowIndex)
+			return err
+		}
+		return nil
+
+	case "filepicker-confirm":
+		if fp := e.FilePicker(); fp != nil {
+			_, _, err := fp.ActivateCursor()
+			return err
+		}
+		return nil
+
+	case "filepicker-cancel":
+		if fp := e.FilePicker(); fp != nil {
+			fp.Close()
+		}
+		return nil
+
 	case "dialog-ok":
 		return e.RespondDialog(tabID, true, s.DialogPromptValue())
 
@@ -1776,7 +1949,7 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 
 func isTextInputTag(tag string) bool {
 	switch tag {
-	case "TextInput", "Input", "TextArea", "SearchBar", "SearchInput":
+	case "TextInput", "TextField", "Input", "TextArea", "SearchBar", "SearchInput":
 		return true
 	default:
 		return false
@@ -1793,8 +1966,47 @@ func (e *Engine) IsFocusedTextInput(tabID fyrebridge.TabID) bool {
 	return n != nil && isTextInputTag(n.Tag) && !isARIADisabled(n)
 }
 
-// EditFocusedText applies a character insertion, newline (for TextArea), backspace,
-// or clear to a focused text input control, honoring `$value` two-way bindings.
+// IsFocusedTextArea reports whether the currently focused control in tabID is a multi-line `<TextArea>`.
+func (e *Engine) IsFocusedTextArea(tabID fyrebridge.TabID) bool {
+	s := e.Session(tabID)
+	if s == nil {
+		return false
+	}
+	n := s.Store.Node(s.FocusedNodeID())
+	return n != nil && n.Tag == "TextArea" && !isARIADisabled(n)
+}
+
+type textLineSpan struct {
+	start int
+	end   int
+}
+
+func computeRuneLines(runes []rune) []textLineSpan {
+	var lines []textLineSpan
+	start := 0
+	for i, r := range runes {
+		if r == '\n' {
+			lines = append(lines, textLineSpan{start: start, end: i})
+			start = i + 1
+		}
+	}
+	lines = append(lines, textLineSpan{start: start, end: len(runes)})
+	return lines
+}
+
+func lineIndexForCursor(lines []textLineSpan, pos int) (lineIdx, col int) {
+	for i, sp := range lines {
+		if pos >= sp.start && pos <= sp.end {
+			return i, pos - sp.start
+		}
+	}
+	last := len(lines) - 1
+	return last, lines[last].end - lines[last].start
+}
+
+// EditFocusedText applies cursor movement (`left`, `right`, `up`, `down`, `home`, `end`)
+// or text edits (`insert`, `newline`, `backspace`, `delete`, `clear`) to a focused text
+// input control at its live rune cursor index, honoring `$value` two-way bindings.
 func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text string) (bool, error) {
 	s := e.Session(tabID)
 	if s == nil {
@@ -1811,32 +2023,110 @@ func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text str
 		cur = n.ControlState.Text
 	} else if v, ok := n.Attr("value"); ok {
 		cur = v
+	} else if n.Tag == "TextArea" {
+		if txt := strings.TrimSpace(n.TextContent()); txt != "" {
+			cur = txt
+		}
 	}
 
+	runes := []rune(cur)
+	pos := s.TextCursor(nodeID, len(runes))
+	newPos := pos
 	next := cur
+
 	switch action {
+	case "left":
+		if pos > 0 {
+			pos--
+		}
+		s.SetTextCursor(nodeID, pos)
+		return true, nil
+	case "right":
+		if pos < len(runes) {
+			pos++
+		}
+		s.SetTextCursor(nodeID, pos)
+		return true, nil
+	case "home":
+		if n.Tag == "TextArea" {
+			lines := computeRuneLines(runes)
+			li, _ := lineIndexForCursor(lines, pos)
+			s.SetTextCursor(nodeID, lines[li].start)
+		} else {
+			s.SetTextCursor(nodeID, 0)
+		}
+		return true, nil
+	case "end":
+		if n.Tag == "TextArea" {
+			lines := computeRuneLines(runes)
+			li, _ := lineIndexForCursor(lines, pos)
+			s.SetTextCursor(nodeID, lines[li].end)
+		} else {
+			s.SetTextCursor(nodeID, len(runes))
+		}
+		return true, nil
+	case "up":
+		if n.Tag != "TextArea" {
+			return false, nil
+		}
+		lines := computeRuneLines(runes)
+		li, col := lineIndexForCursor(lines, pos)
+		if li > 0 {
+			prev := lines[li-1]
+			targetCol := col
+			if maxCol := prev.end - prev.start; targetCol > maxCol {
+				targetCol = maxCol
+			}
+			s.SetTextCursor(nodeID, prev.start+targetCol)
+		}
+		return true, nil
+	case "down":
+		if n.Tag != "TextArea" {
+			return false, nil
+		}
+		lines := computeRuneLines(runes)
+		li, col := lineIndexForCursor(lines, pos)
+		if li+1 < len(lines) {
+			nxt := lines[li+1]
+			targetCol := col
+			if maxCol := nxt.end - nxt.start; targetCol > maxCol {
+				targetCol = maxCol
+			}
+			s.SetTextCursor(nodeID, nxt.start+targetCol)
+		}
+		return true, nil
 	case "insert":
 		if text == "" {
 			return false, nil
 		}
-		next = cur + text
+		ins := []rune(text)
+		next = string(runes[:pos]) + text + string(runes[pos:])
+		newPos = pos + len(ins)
 	case "newline":
 		if n.Tag == "TextArea" {
-			next = cur + "\n"
+			next = string(runes[:pos]) + "\n" + string(runes[pos:])
+			newPos = pos + 1
 		} else {
 			return false, nil
 		}
 	case "backspace":
-		runes := []rune(cur)
-		if len(runes) > 0 {
-			next = string(runes[:len(runes)-1])
+		if pos > 0 {
+			next = string(runes[:pos-1]) + string(runes[pos:])
+			newPos = pos - 1
+		}
+	case "delete":
+		if pos < len(runes) {
+			next = string(runes[:pos]) + string(runes[pos+1:])
+			newPos = pos
 		}
 	case "clear":
 		next = ""
+		newPos = 0
 	default:
 		return false, nil
 	}
 
+	s.SetTextCursor(nodeID, newPos)
 	if next == cur {
 		return true, nil
 	}
@@ -2145,6 +2435,7 @@ func (e *Engine) handleNavigation(ev fyrebridge.NavigationEvent) {
 		s.focusedNodeID = 0
 		s.hoveredNodeID = 0
 		s.selectedRows = make(map[fyrebridge.NodeID]int)
+		s.textCursors = make(map[fyrebridge.NodeID]int)
 	case fyrebridge.NavigationFailed:
 		s.lastNavError = ev.Error
 		s.lastNavStatusCode = ev.StatusCode
@@ -2172,6 +2463,7 @@ func (e *Engine) handleDialogRequest(req fyrebridge.DialogRequest) {
 	s.mu.Lock()
 	s.activeDialog = &cp
 	s.dialogPromptValue = req.DefaultValue
+	s.dialogSelectedBtn = 0
 	s.mu.Unlock()
 }
 
@@ -2188,6 +2480,7 @@ func (e *Engine) handleDialogResponse(resp fyrebridge.DialogResponse) {
 		if s.activeDialog != nil && s.activeDialog.ID == resp.RequestID {
 			s.activeDialog = nil
 			s.dialogPromptValue = ""
+			s.dialogSelectedBtn = 0
 		}
 		s.mu.Unlock()
 	}

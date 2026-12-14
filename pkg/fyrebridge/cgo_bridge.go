@@ -264,9 +264,54 @@ void fyre_geometry_update_node(
 import "C"
 
 import (
+	"encoding/json"
+	"fmt"
 	"runtime/cgo"
+	"sync/atomic"
 	"unsafe"
 )
+
+var (
+	cgoRecoveredPanics atomic.Uint64
+	cgoActiveHandles   atomic.Int64
+)
+
+func newTrackedHandle(v any) cgo.Handle {
+	cgoActiveHandles.Add(1)
+	return cgo.NewHandle(v)
+}
+
+func deleteTrackedHandle(h cgo.Handle) {
+	if h == 0 {
+		return
+	}
+	h.Delete()
+	cgoActiveHandles.Add(-1)
+}
+
+// ActiveCgoHandles returns the number of currently live cgo.Handle entries
+// owned by the crane-mock bridge (must return to 0 after hosts/engines close).
+func ActiveCgoHandles() int64 {
+	return cgoActiveHandles.Load()
+}
+
+// CgoRecoveredPanicCount returns the number of Go panics safely recovered at
+// the cgo //export callback boundary without crashing the process or terminal.
+func CgoRecoveredPanicCount() uint64 {
+	return cgoRecoveredPanics.Load()
+}
+
+func recoverCgoErrorJSON(callback string, r any) C.crane_owned_bytes_t {
+	cgoRecoveredPanics.Add(1)
+	out, err := json.Marshal(map[string]string{
+		"error": fmt.Sprintf("FYRE-BRIDGE-PANIC: %s recovered panic: %v", callback, r),
+	})
+	if err != nil || len(out) == 0 {
+		return C.crane_owned_bytes_t{}
+	}
+	p, l := bytesArg(out)
+	return C.fyre_alloc_and_copy(p, l)
+}
 
 // Callback function types stored inside runtime/cgo.Handle.
 type (
@@ -335,6 +380,11 @@ func borrowedBytesToString(ptr *C.uint8_t, n C.size_t) string {
 
 //export goCraneOnEvent
 func goCraneOnEvent(handle C.uintptr_t, kind C.uint32_t, tabID C.uint64_t, ptr *C.uint8_t, n C.size_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			cgoRecoveredPanics.Add(1)
+		}
+	}()
 	if handle == 0 {
 		return
 	}
@@ -351,7 +401,13 @@ func goCraneDynamicRoute(
 	urlPtr *C.uint8_t, urlLen C.size_t,
 	acceptPtr *C.uint8_t, acceptLen C.size_t,
 	profPtr *C.uint8_t, profLen C.size_t,
-) C.crane_owned_bytes_t {
+) (ret C.crane_owned_bytes_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			cgoRecoveredPanics.Add(1)
+			ret = C.crane_owned_bytes_t{}
+		}
+	}()
 	if handle == 0 {
 		return C.crane_owned_bytes_t{}
 	}
@@ -372,7 +428,13 @@ func goCraneDynamicRoute(
 }
 
 //export goCraneSupportsProbe
-func goCraneSupportsProbe(handle C.uintptr_t, stmtPtr *C.uint8_t, stmtLen C.size_t) C.bool {
+func goCraneSupportsProbe(handle C.uintptr_t, stmtPtr *C.uint8_t, stmtLen C.size_t) (ret C.bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			cgoRecoveredPanics.Add(1)
+			ret = C.bool(false)
+		}
+	}()
 	if handle == 0 {
 		return C.bool(false)
 	}
@@ -385,13 +447,23 @@ func goCraneSupportsProbe(handle C.uintptr_t, stmtPtr *C.uint8_t, stmtLen C.size
 
 //export goCraneDestroyHandle
 func goCraneDestroyHandle(handle C.uintptr_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			cgoRecoveredPanics.Add(1)
+		}
+	}()
 	if handle != 0 {
-		cgo.Handle(handle).Delete()
+		deleteTrackedHandle(cgo.Handle(handle))
 	}
 }
 
 //export goCraneOnInput
 func goCraneOnInput(handle C.uintptr_t, tabID C.uint64_t, ptr *C.uint8_t, n C.size_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			cgoRecoveredPanics.Add(1)
+		}
+	}()
 	if handle == 0 {
 		return
 	}
@@ -404,6 +476,11 @@ func goCraneOnInput(handle C.uintptr_t, tabID C.uint64_t, ptr *C.uint8_t, n C.si
 
 //export goCraneOnDialog
 func goCraneOnDialog(handle C.uintptr_t, requestID C.uint64_t, ptr *C.uint8_t, n C.size_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			cgoRecoveredPanics.Add(1)
+		}
+	}()
 	if handle == 0 {
 		return
 	}
@@ -420,7 +497,12 @@ func goCraneInvokeCapability(
 	capPtr *C.uint8_t, capLen C.size_t,
 	methPtr *C.uint8_t, methLen C.size_t,
 	payPtr *C.uint8_t, payLen C.size_t,
-) C.crane_owned_bytes_t {
+) (ret C.crane_owned_bytes_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = recoverCgoErrorJSON("goCraneInvokeCapability", r)
+		}
+	}()
 	if handle == 0 {
 		return C.crane_owned_bytes_t{}
 	}
@@ -447,7 +529,12 @@ func goCraneInvokeNativeFunction(
 	nodeID C.uint64_t,
 	fnPtr *C.uint8_t, fnLen C.size_t,
 	argPtr *C.uint8_t, argLen C.size_t,
-) C.crane_owned_bytes_t {
+) (ret C.crane_owned_bytes_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = recoverCgoErrorJSON("goCraneInvokeNativeFunction", r)
+		}
+	}()
 	if handle == 0 {
 		return C.crane_owned_bytes_t{}
 	}
@@ -607,8 +694,8 @@ func craneVSSResolve(req *wireVSSResolveRequest, probe cgoSupportsProbeFunc) (wi
 	var handle cgo.Handle
 	hasProbe := probe != nil
 	if hasProbe {
-		handle = cgo.NewHandle(probe)
-		defer handle.Delete()
+		handle = newTrackedHandle(probe)
+		defer deleteTrackedHandle(handle)
 	}
 
 	var out C.crane_owned_bytes_t
@@ -660,12 +747,12 @@ const (
 func craneHostCreate(mode uint32, dialect string, onEvent cgoEventCallback) (craneHostPtr, cgo.Handle) {
 	var handle cgo.Handle
 	if onEvent != nil {
-		handle = cgo.NewHandle(onEvent)
+		handle = newTrackedHandle(onEvent)
 	}
 	dp, dl := stringArg(dialect)
 	host := C.fyre_host_create(C.uint32_t(mode), dp, dl, C.uintptr_t(handle))
 	if host == nil && handle != 0 {
-		handle.Delete()
+		deleteTrackedHandle(handle)
 		return nil, 0
 	}
 	return host, handle
@@ -688,7 +775,7 @@ func craneHostSetInputHook(host craneHostPtr, hook cgoInputHookCallback) {
 		C.fyre_host_set_input_hook(host, 0)
 		return
 	}
-	h := cgo.NewHandle(hook)
+	h := newTrackedHandle(hook)
 	C.fyre_host_set_input_hook(host, C.uintptr_t(h))
 }
 
@@ -697,7 +784,7 @@ func craneHostSetDialogHook(host craneHostPtr, hook cgoDialogHookCallback) {
 		C.fyre_host_set_dialog_hook(host, 0)
 		return
 	}
-	h := cgo.NewHandle(hook)
+	h := newTrackedHandle(hook)
 	C.fyre_host_set_dialog_hook(host, C.uintptr_t(h))
 }
 
@@ -709,7 +796,7 @@ func craneHostRegisterRoute(host craneHostPtr, path, vml string, offlineCached b
 
 func craneHostRegisterDynamicRoute(host craneHostPtr, path string, handler cgoDynamicRouteCallback, offlineCached bool) bool {
 	pp, pl := stringArg(path)
-	h := cgo.NewHandle(handler)
+	h := newTrackedHandle(handler)
 	// On error, C invokes destroy_ctx (which deletes h); on success, C owns h until eviction/destroy.
 	return C.fyre_host_register_dynamic_route(host, pp, pl, C.uintptr_t(h), C.bool(offlineCached)) == C.CRANE_MOCK_OK
 }
@@ -838,7 +925,7 @@ func craneHostSetDialectCapabilities(host craneHostPtr, caps wireDialectCapabili
 	var handle cgo.Handle
 	hasProbe := probe != nil
 	if hasProbe {
-		handle = cgo.NewHandle(probe)
+		handle = newTrackedHandle(probe)
 	}
 	C.fyre_host_set_dialect_capabilities(host, p, l, C.bool(hasProbe), C.uintptr_t(handle))
 }
@@ -884,7 +971,7 @@ func craneHostSetCapabilityHook(host craneHostPtr, hook cgoCapabilityCallback) {
 		C.fyre_host_set_capability_hook(host, 0)
 		return
 	}
-	h := cgo.NewHandle(hook)
+	h := newTrackedHandle(hook)
 	C.fyre_host_set_capability_hook(host, C.uintptr_t(h))
 }
 
@@ -906,7 +993,7 @@ func craneHostSetNativeFunctionHook(host craneHostPtr, hook cgoNativeFuncCallbac
 		C.fyre_host_set_native_function_hook(host, 0)
 		return
 	}
-	h := cgo.NewHandle(hook)
+	h := newTrackedHandle(hook)
 	C.fyre_host_set_native_function_hook(host, C.uintptr_t(h))
 }
 

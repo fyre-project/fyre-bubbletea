@@ -12,7 +12,74 @@ import (
 	"sync"
 
 	"charm.land/bubbles/v2/filepicker"
+	tea "charm.land/bubbletea/v2"
 )
+
+const (
+	// FilePickerCapabilityID is the canonical cross-client capability identifier
+	// for the native TUI file picker.
+	FilePickerCapabilityID = "fyre.filePicker"
+	// FilePickerLegacyAliasID is retained as a backwards-compatible alias.
+	FilePickerLegacyAliasID = "file-picker"
+)
+
+// TerminalCommandQueue is a thread-safe io.Writer adapter that collects terminal
+// escape sequences (e.g. BEL `\x07`, OSC-9/777/99 notifications, OSC-52) and
+// drains them as Bubble Tea v2 `tea.Raw` commands so escape output is always
+// synchronized with Bubble Tea's alt-screen renderer.
+type TerminalCommandQueue struct {
+	mu      sync.Mutex
+	pending []string
+}
+
+// NewTerminalCommandQueue constructs an empty TerminalCommandQueue.
+func NewTerminalCommandQueue() *TerminalCommandQueue {
+	return &TerminalCommandQueue{}
+}
+
+// Write appends p as a pending raw terminal escape sequence.
+func (q *TerminalCommandQueue) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	q.mu.Lock()
+	q.pending = append(q.pending, string(p))
+	q.mu.Unlock()
+	return len(p), nil
+}
+
+// Drain returns and clears all queued escape sequences.
+func (q *TerminalCommandQueue) Drain() []string {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	if len(q.pending) == 0 {
+		q.mu.Unlock()
+		return nil
+	}
+	out := q.pending
+	q.pending = nil
+	q.mu.Unlock()
+	return out
+}
+
+// DrainCmd drains all queued escape sequences into a Bubble Tea v2 `tea.Cmd`
+// emitting `tea.Raw` messages, or nil when nothing is queued.
+func (q *TerminalCommandQueue) DrainCmd() tea.Cmd {
+	seqs := q.Drain()
+	if len(seqs) == 0 {
+		return nil
+	}
+	if len(seqs) == 1 {
+		return tea.Raw(seqs[0])
+	}
+	cmds := make([]tea.Cmd, len(seqs))
+	for i, s := range seqs {
+		cmds[i] = tea.Raw(s)
+	}
+	return tea.Batch(cmds...)
+}
 
 // Capability is a native terminal capability exposed to Fyre documents and JS
 // via `crane_mock_host_register_capability_id` + `crane_mock_host_invoke_capability`.
@@ -81,6 +148,13 @@ func (c *OSC52Clipboard) SetWriter(w io.Writer) {
 	c.mu.Unlock()
 }
 
+// HasWriter reports whether an output writer is attached to emit OSC-52 bytes.
+func (c *OSC52Clipboard) HasWriter() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.writer != nil
+}
+
 // OSC52Sequence returns the OSC-52 escape sequence encoding text for the system clipboard.
 func OSC52Sequence(text string) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(text))
@@ -141,6 +215,7 @@ func (c *OSC52Clipboard) Invoke(method string, payloadJSON string) (string, erro
 			"ok":       true,
 			"bytes":    len(req.Text),
 			"sequence": seq,
+			"emitted":  c.HasWriter(),
 		})
 		return string(out), nil
 
@@ -184,6 +259,13 @@ func (h *BellHaptics) SetWriter(w io.Writer) {
 	h.mu.Lock()
 	h.writer = w
 	h.mu.Unlock()
+}
+
+// HasWriter reports whether an output writer is attached to emit BEL (`\x07`) bytes.
+func (h *BellHaptics) HasWriter() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.writer != nil
 }
 
 // Trigger emits BEL (`\x07`) if a writer is configured and activates VisualFlash.
@@ -299,6 +381,13 @@ func (n *OSCNotifications) SetWriter(w io.Writer) {
 	n.mu.Lock()
 	n.writer = w
 	n.mu.Unlock()
+}
+
+// HasWriter reports whether an output writer is attached to emit OSC notification bytes.
+func (n *OSCNotifications) HasWriter() bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.writer != nil
 }
 
 // FormatOSCNotification builds an OSC-9, OSC-777, or OSC-99 escape sequence with
@@ -433,6 +522,11 @@ type TUIFilePicker struct {
 	selectedPath string
 	entries      []FileEntry
 	cursor       int
+	open         bool
+	title        string
+	cancelled    bool
+	onSelect     func(path string)
+	onCancel     func()
 }
 
 // NewTUIFilePicker creates a TUIFilePicker initialized to initialDir (or os.Getwd()).
@@ -454,13 +548,147 @@ func NewTUIFilePicker(initialDir string) *TUIFilePicker {
 	p := &TUIFilePicker{
 		model:      fp,
 		currentDir: initialDir,
+		title:      "Select File",
 	}
 	_, _ = p.ListDirectory(initialDir)
 	return p
 }
 
-// ID returns "file-picker".
-func (p *TUIFilePicker) ID() string { return "file-picker" }
+// ID returns the canonical capability ID "fyre.filePicker".
+func (p *TUIFilePicker) ID() string { return FilePickerCapabilityID }
+
+// SetCallbacks registers optional callbacks fired when the user confirms a file
+// or cancels the interactive TUI file picker modal.
+func (p *TUIFilePicker) SetCallbacks(onSelect func(path string), onCancel func()) {
+	p.mu.Lock()
+	p.onSelect = onSelect
+	p.onCancel = onCancel
+	p.mu.Unlock()
+}
+
+// Open activates the interactive TUI file picker modal at dir (or currentDir if empty).
+func (p *TUIFilePicker) Open(dir string) error {
+	if _, err := p.ListDirectory(dir); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.open = true
+	p.cancelled = false
+	p.cursor = 0
+	p.mu.Unlock()
+	return nil
+}
+
+// Close dismisses the interactive TUI file picker modal without selecting a file.
+func (p *TUIFilePicker) Close() {
+	p.mu.Lock()
+	wasOpen := p.open
+	p.open = false
+	p.cancelled = true
+	cb := p.onCancel
+	p.mu.Unlock()
+	if wasOpen && cb != nil {
+		cb()
+	}
+}
+
+// IsOpen reports whether the interactive TUI file picker modal is currently visible.
+func (p *TUIFilePicker) IsOpen() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.open
+}
+
+// Title returns the modal header title.
+func (p *TUIFilePicker) Title() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if strings.TrimSpace(p.title) == "" {
+		return "Select File"
+	}
+	return p.title
+}
+
+// CurrentDir returns the currently displayed directory path.
+func (p *TUIFilePicker) CurrentDir() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.currentDir
+}
+
+// Cursor returns the currently highlighted entry index.
+func (p *TUIFilePicker) Cursor() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cursor
+}
+
+// Entries returns a snapshot of the current directory entries.
+func (p *TUIFilePicker) Entries() []FileEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]FileEntry, len(p.entries))
+	copy(out, p.entries)
+	return out
+}
+
+// ParentDir navigates the file picker up one directory level.
+func (p *TUIFilePicker) ParentDir() error {
+	p.mu.Lock()
+	cur := p.currentDir
+	p.mu.Unlock()
+	parent := filepath.Dir(cur)
+	if parent == "" || parent == cur {
+		return nil
+	}
+	_, err := p.ListDirectory(parent)
+	return err
+}
+
+// ActivateCursor enters the highlighted directory or selects the highlighted file
+// (closing the modal and invoking onSelect).
+func (p *TUIFilePicker) ActivateCursor() (string, bool, error) {
+	p.mu.Lock()
+	if len(p.entries) == 0 || p.cursor < 0 || p.cursor >= len(p.entries) {
+		p.mu.Unlock()
+		return "", false, nil
+	}
+	ent := p.entries[p.cursor]
+	p.mu.Unlock()
+
+	if ent.IsDir {
+		_, err := p.ListDirectory(ent.Path)
+		return "", false, err
+	}
+	abs, err := p.Select(ent.Path)
+	if err != nil {
+		return "", false, err
+	}
+	p.mu.Lock()
+	p.open = false
+	p.cancelled = false
+	cb := p.onSelect
+	p.mu.Unlock()
+	if cb != nil {
+		cb(abs)
+	}
+	return abs, true, nil
+}
+
+// SelectIndex sets the cursor to idx and activates that entry (for mouse clicks).
+func (p *TUIFilePicker) SelectIndex(idx int) (string, bool, error) {
+	p.mu.Lock()
+	if idx < 0 || idx >= len(p.entries) {
+		p.mu.Unlock()
+		return "", false, nil
+	}
+	p.cursor = idx
+	p.mu.Unlock()
+	return p.ActivateCursor()
+}
 
 // Model returns a copy of the underlying Bubbles v2 filepicker.Model for embedding
 // inside interactive Bubble Tea programs.
@@ -626,18 +854,22 @@ func (p *TUIFilePicker) View() string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-// Invoke handles JSON capability methods: "list"/"open", "navigate", "select", "view".
+// Invoke handles JSON capability methods: "list", "open"/"present"/"browse",
+// "close"/"dismiss", "navigate", "select", "view".
 func (p *TUIFilePicker) Invoke(method string, payloadJSON string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(method)) {
-	case "list", "open", "browse":
+	m := strings.ToLower(strings.TrimSpace(method))
+	switch m {
+	case "list", "open", "present", "show", "browse":
 		var req struct {
 			Dir          string   `json:"dir"`
+			Title        string   `json:"title"`
 			AllowedTypes []string `json:"allowedTypes"`
 			ShowHidden   *bool    `json:"showHidden"`
+			Modal        *bool    `json:"modal"`
 		}
 		if strings.TrimSpace(payloadJSON) != "" {
 			if err := json.Unmarshal([]byte(payloadJSON), &req); err != nil {
-				return "", fmt.Errorf("file-picker.%s: invalid JSON: %w", method, err)
+				return "", fmt.Errorf("fyre.filePicker.%s: invalid JSON: %w", method, err)
 			}
 		}
 		if len(req.AllowedTypes) > 0 {
@@ -653,21 +885,38 @@ func (p *TUIFilePicker) Invoke(method string, payloadJSON string) (string, error
 		if err != nil {
 			return "", err
 		}
+		shouldOpen := m == "open" || m == "present" || m == "show" || m == "browse"
+		if req.Modal != nil {
+			shouldOpen = *req.Modal
+		}
 		p.mu.Lock()
+		if strings.TrimSpace(req.Title) != "" {
+			p.title = strings.TrimSpace(req.Title)
+		}
+		if shouldOpen {
+			p.open = true
+			p.cancelled = false
+		}
 		curDir := p.currentDir
+		isOpen := p.open
 		p.mu.Unlock()
 		out, _ := json.Marshal(map[string]any{
 			"dir":     curDir,
+			"open":    isOpen,
 			"entries": entries,
 		})
 		return string(out), nil
+
+	case "close", "dismiss":
+		p.Close()
+		return `{"ok":true,"open":false}`, nil
 
 	case "navigate":
 		var req struct {
 			Path string `json:"path"`
 		}
 		if err := json.Unmarshal([]byte(payloadJSON), &req); err != nil {
-			return "", fmt.Errorf("file-picker.navigate: invalid JSON: %w", err)
+			return "", fmt.Errorf("fyre.filePicker.navigate: invalid JSON: %w", err)
 		}
 		p.mu.Lock()
 		cur := p.currentDir
@@ -681,7 +930,7 @@ func (p *TUIFilePicker) Invoke(method string, payloadJSON string) (string, error
 			return "", err
 		}
 		out, _ := json.Marshal(map[string]any{
-			"dir":     p.currentDir,
+			"dir":     p.CurrentDir(),
 			"entries": entries,
 		})
 		return string(out), nil
@@ -691,12 +940,15 @@ func (p *TUIFilePicker) Invoke(method string, payloadJSON string) (string, error
 			Path string `json:"path"`
 		}
 		if err := json.Unmarshal([]byte(payloadJSON), &req); err != nil {
-			return "", fmt.Errorf("file-picker.select: invalid JSON: %w", err)
+			return "", fmt.Errorf("fyre.filePicker.select: invalid JSON: %w", err)
 		}
 		sel, err := p.Select(req.Path)
 		if err != nil {
 			return "", err
 		}
+		p.mu.Lock()
+		p.open = false
+		p.mu.Unlock()
 		out, _ := json.Marshal(map[string]any{
 			"ok":   true,
 			"path": sel,
@@ -710,7 +962,7 @@ func (p *TUIFilePicker) Invoke(method string, payloadJSON string) (string, error
 		return string(out), nil
 
 	default:
-		return "", fmt.Errorf("file-picker: unknown method %q", method)
+		return "", fmt.Errorf("fyre.filePicker: unknown method %q", method)
 	}
 }
 

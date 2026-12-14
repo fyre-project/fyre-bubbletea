@@ -252,7 +252,7 @@ func (h *LocalVMLMockHost) Close() {
 			craneHostDestroy(ch)
 		}
 		if evHandle != 0 {
-			evHandle.Delete()
+			deleteTrackedHandle(evHandle)
 		}
 		h.core.hostMu.Unlock()
 	})
@@ -1547,7 +1547,10 @@ func addListener[T any](mu *sync.RWMutex, nextID *uint64, list *[]listenerEntry[
 		mu.Lock()
 		for i := range *list {
 			if (*list)[i].id == id {
-				*list = append((*list)[:i], (*list)[i+1:]...)
+				copy((*list)[i:], (*list)[i+1:])
+				var zero listenerEntry[T]
+				(*list)[len(*list)-1] = zero
+				*list = (*list)[:len(*list)-1]
 				break
 			}
 		}
