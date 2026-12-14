@@ -1,4 +1,4 @@
-module dev.fyre.bubbletea
+module github.com/fyre-project/fyre-bubbletea
 
 go 1.26.0
 

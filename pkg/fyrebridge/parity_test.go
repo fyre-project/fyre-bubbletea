@@ -3,6 +3,7 @@ package fyrebridge
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -354,31 +355,65 @@ func TestCraneMockDevToolsAndHostLifecycleAPIs(t *testing.T) {
 		t.Fatalf("expected ScrollToOp (%v) and ScrollIntoViewOp (%v) in commits", foundScrollTo, foundIntoView)
 	}
 
-	// IMEEvent & AttributeMutationEvent round-trip
-	var gotIME, gotAttrMut bool
+	// Unidirectional IMEEvent, EditControlEvent (with EditRevision), and CustomEvent round-trip
+	var gotIME, gotEdit, gotCustom bool
 	unsubIn := host.OnInput(func(_ TabID, ev InputEvent) {
 		switch e := ev.(type) {
 		case IMEEvent:
 			if e.NodeID == 10 && e.Phase == IMEPhaseEnd && e.Text == "pasted" {
 				gotIME = true
 			}
-		case AttributeMutationEvent:
-			v := ""
-			if e.Value != nil {
-				v = *e.Value
+		case EditControlEvent:
+			if e.NodeID == 10 && e.State.Kind == ControlStateText && e.State.Text == "next" && e.EditRevision == 42 {
+				gotEdit = true
 			}
-			if e.NodeID == 10 && e.Name == "value" && v == "next" && e.EventName == "input" {
-				gotAttrMut = true
+		case CustomEvent:
+			if e.NodeID == 10 && e.Name == "dismiss" && e.Detail == `{"reason":"escape"}` {
+				gotCustom = true
 			}
 		}
 	})
 	defer unsubIn()
 
 	_ = host.DispatchInput(tabID, IMEEvent{NodeID: 10, Phase: IMEPhaseEnd, Text: "pasted"})
-	val := "next"
-	_ = host.DispatchInput(tabID, AttributeMutationEvent{NodeID: 10, Name: "value", Value: &val, EventName: "input"})
-	if !gotIME || !gotAttrMut {
-		t.Fatalf("expected IMEEvent (%v) and AttributeMutationEvent (%v)", gotIME, gotAttrMut)
+	_ = host.DispatchInput(tabID, EditControlEvent{NodeID: 10, State: TextControlState("next"), EditRevision: 42})
+	_ = host.DispatchInput(tabID, CustomEvent{NodeID: 10, Name: "dismiss", Detail: `{"reason":"escape"}`})
+	if !gotIME || !gotEdit || !gotCustom {
+		t.Fatalf("expected IMEEvent (%v), EditControlEvent (%v), and CustomEvent (%v)", gotIME, gotEdit, gotCustom)
+	}
+
+	// Verify legacy tag 7 is rejected on wire decode
+	if _, err := DecodeInputEventWire([]byte{7, 1, 0, 0, 0, 0, 0, 0, 0}); !errors.Is(err, ErrWireInvalidTag) {
+		t.Fatalf("expected ErrWireInvalidTag for tag 7, got %v", err)
+	}
+
+	// Verify CRANE_EVENT_FONT_FACE (kind=7) with non-UTF-8 raw binary FontBytes
+	var gotFont FontFacePayload
+	unsubFont := host.OnFontFace(func(ff FontFacePayload) { gotFont = ff })
+	defer unsubFont()
+	srcURL := "https://cdn.fyre.dev/inter.ttf"
+	rawBytes := []byte{0x00, 0x01, 0x00, 0x00, 0xff, 0xfe, 0x80, 0xc0}
+	host.EmitFontFace(FontFacePayload{
+		NodeID:    77,
+		Family:    "Inter",
+		Weight:    600,
+		Style:     FontStyleNormal,
+		Display:   FontDisplaySwap,
+		SrcURL:    &srcURL,
+		FontBytes: rawBytes,
+	})
+	if gotFont.NodeID != 77 || gotFont.Family != "Inter" || len(gotFont.FontBytes) != len(rawBytes) {
+		t.Fatalf("unexpected FontFacePayload: %+v", gotFont)
+	}
+
+	// Verify SetCSSEnv physical TRBL wire round-trip
+	env := CSSEnv{SafeAreaTop: 47, SafeAreaRight: 12, SafeAreaBottom: 34, SafeAreaLeft: 16, KeyboardHeight: 291.5}
+	if err := host.SetCSSEnv(tabID, env); err != nil {
+		t.Fatalf("SetCSSEnv: %v", err)
+	}
+	decodedEnv, err := DecodeCSSEnvWire(EncodeCSSEnvWire(env))
+	if err != nil || decodedEnv != env {
+		t.Fatalf("CSSEnv round-trip mismatch: got %+v err=%v", decodedEnv, err)
 	}
 }
 

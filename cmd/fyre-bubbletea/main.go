@@ -8,8 +8,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
-	"dev.fyre.bubbletea/pkg/showcase"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/showcase"
 )
 
 func main() {

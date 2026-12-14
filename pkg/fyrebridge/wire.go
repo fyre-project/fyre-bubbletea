@@ -5,23 +5,37 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"unicode/utf8"
 )
 
 const (
-	wireMagic          uint32 = 0x46595201 // "FYR\x01"
-	wireMaxTreeNodes          = 500_000
-	wireMaxListItems          = 500_000
-	wireMaxStringBytes        = 32 * 1024 * 1024
+	wireMagic               uint32 = 0x46595201 // "FYR\x01"
+	wireMaxFrameBytes              = 64 * 1024 * 1024
+	wireMaxTreeNodes               = 500_000
+	wireMaxCommitOps               = 100_000
+	wireMaxListItems               = 500_000
+	wireMaxStringBytes             = 32 * 1024 * 1024
+	wireMinSubtreeNodeBytes        = 31
 )
 
+// Wire decoding sentinel errors (client-spec v1.2.0 / crane-mock v0.3.0).
 var (
-	errWireUnexpectedEOF = errors.New("fyrebridge wire: unexpected EOF")
-	errWireInvalidMagic  = errors.New("fyrebridge wire: invalid magic")
-	errWireInvalidTag    = errors.New("fyrebridge wire: invalid tag")
-	errWireLimitExceeded = errors.New("fyrebridge wire: limit exceeded")
+	ErrWireUnexpectedEOF = errors.New("fyrebridge wire: unexpected EOF")
+	ErrWireInvalidMagic  = errors.New("fyrebridge wire: invalid magic")
+	ErrWireInvalidTag    = errors.New("fyrebridge wire: invalid tag")
+	ErrWireLimitExceeded = errors.New("fyrebridge wire: limit exceeded")
+	ErrWireInvalidUTF8   = errors.New("fyrebridge wire: invalid UTF-8")
+	ErrWireTrailingBytes = errors.New("fyrebridge wire: trailing bytes")
+
+	errWireUnexpectedEOF = ErrWireUnexpectedEOF
+	errWireInvalidMagic  = ErrWireInvalidMagic
+	errWireInvalidTag    = ErrWireInvalidTag
+	errWireLimitExceeded = ErrWireLimitExceeded
+	errWireInvalidUTF8   = ErrWireInvalidUTF8
+	errWireTrailingBytes = ErrWireTrailingBytes
 )
 
-// Wire enum constants aligned 1:1 with `crane-mock/src/types.zig`.
+// Wire enum constants aligned 1:1 with `crane-mock/src/types.zig` (v0.3.0).
 const (
 	wireNodeKindDocument         uint8 = 0
 	wireNodeKindElement          uint8 = 1
@@ -59,15 +73,15 @@ const (
 	wireOpSetInternedStyles    uint8 = 12
 )
 
+// InputEvent wire tags (strictly 0..6; any tag >= 7 is rejected with ErrWireInvalidTag).
 const (
-	wireInputActivate          uint8 = 0
-	wireInputEditControl       uint8 = 1
-	wireInputKey               uint8 = 2
-	wireInputIME               uint8 = 3
-	wireInputFocus             uint8 = 4
-	wireInputHover             uint8 = 5
-	wireInputCustomEvent       uint8 = 6
-	wireInputAttributeMutation uint8 = 7
+	wireInputActivate    uint8 = 0
+	wireInputEditControl uint8 = 1
+	wireInputKey         uint8 = 2
+	wireInputIME         uint8 = 3
+	wireInputFocus       uint8 = 4
+	wireInputHover       uint8 = 5
+	wireInputCustomEvent uint8 = 6
 )
 
 const (
@@ -128,25 +142,26 @@ type wireSubtreeNode struct {
 }
 
 type wireRenderOp struct {
-	Tag               uint8
-	Root              *wireSubtreeNode
-	ParentID          NodeID
-	PreviousSiblingID *NodeID
-	Node              *wireSubtreeNode
-	NodeID            NodeID
-	FocusNodeID       *NodeID
-	Name              string
-	Value             string
-	Text              string
-	ControlState      wireControlState
-	InteractionStates uint32
-	ScrollX           float64
-	ScrollY           float64
-	ScrollAnchor      uint8
-	Animated          bool
-	ResolvedStyles    []string
-	HasResolvedStyles bool
-	StyleIndices      []uint32
+	Tag                      uint8
+	Root                     *wireSubtreeNode
+	ParentID                 NodeID
+	PreviousSiblingID        *NodeID
+	Node                     *wireSubtreeNode
+	NodeID                   NodeID
+	FocusNodeID              *NodeID
+	Name                     string
+	Value                    string
+	Text                     string
+	ControlState             wireControlState
+	AcknowledgedEditRevision uint64
+	InteractionStates        uint32
+	ScrollX                  float64
+	ScrollY                  float64
+	ScrollAnchor             uint8
+	Animated                 bool
+	ResolvedStyles           []string
+	HasResolvedStyles        bool
+	StyleIndices             []uint32
 }
 
 type wireRenderCommit struct {
@@ -200,31 +215,30 @@ type wireConsoleEvent struct {
 }
 
 type wireFontFacePayload struct {
-	Family        string
-	SourceURL     *string
-	Weight        uint16
-	Style         uint8
-	Display       uint8
-	Data          *string
-	FileExtension *string
+	NodeID    NodeID
+	Family    string
+	Weight    uint16
+	Style     uint8
+	Display   uint8
+	SrcURL    *string
+	FontBytes []byte
 }
 
 type wireInputEvent struct {
-	Tag        uint8
-	NodeID     NodeID
-	OptNodeID  *NodeID
-	State      wireControlState
-	Key        string
-	Code       string
-	IsDown     bool
-	Modifiers  uint32
-	IMEPhase   uint8
-	Text       string
-	IsHovering bool
-	Name       string
-	DetailJSON *string
-	AttrValue  *string
-	EventName  string
+	Tag          uint8
+	NodeID       NodeID
+	OptNodeID    *NodeID
+	State        wireControlState
+	EditRevision uint64
+	Key          string
+	Code         string
+	IsDown       bool
+	Modifiers    uint32
+	IMEPhase     uint8
+	Text         string
+	IsHovering   bool
+	Name         string
+	DetailJSON   *string
 }
 
 type wireClientProfile struct {
@@ -363,6 +377,11 @@ func (e *wireEncoder) writeStr(s string) {
 	e.buf = append(e.buf, s...)
 }
 
+func (e *wireEncoder) writeRawBytes(b []byte) {
+	e.writeU32(uint32(len(b)))
+	e.buf = append(e.buf, b...)
+}
+
 func (e *wireEncoder) writeOptStr(s *string) {
 	if s == nil {
 		e.writeU8(0)
@@ -370,6 +389,15 @@ func (e *wireEncoder) writeOptStr(s *string) {
 	}
 	e.writeU8(1)
 	e.writeStr(*s)
+}
+
+func (e *wireEncoder) writeOptBytes(b []byte) {
+	if b == nil {
+		e.writeU8(0)
+		return
+	}
+	e.writeU8(1)
+	e.writeRawBytes(b)
 }
 
 func (e *wireEncoder) writeOptNodeID(v *NodeID) {
@@ -498,6 +526,7 @@ func (e *wireEncoder) writeRenderOp(op wireRenderOp) {
 	case wireOpSetControlState:
 		e.writeU64(uint64(op.NodeID))
 		e.writeControlState(op.ControlState)
+		e.writeU64(op.AcknowledgedEditRevision)
 	case wireOpSetFocus:
 		e.writeOptNodeID(op.FocusNodeID)
 	case wireOpSetInteractionStates:
@@ -544,6 +573,24 @@ func (e *wireEncoder) writeDialogResponse(resp wireDialogResponse) {
 	e.writeOptStr(resp.Text)
 }
 
+func (e *wireEncoder) writeFontFacePayload(ff wireFontFacePayload) {
+	e.writeU64(uint64(ff.NodeID))
+	e.writeStr(ff.Family)
+	e.writeU16(ff.Weight)
+	e.writeU8(ff.Style)
+	e.writeU8(ff.Display)
+	e.writeOptStr(ff.SrcURL)
+	e.writeOptBytes(ff.FontBytes)
+}
+
+func (e *wireEncoder) writeCSSEnv(env CSSEnv) {
+	e.writeF64(env.SafeAreaTop)
+	e.writeF64(env.SafeAreaRight)
+	e.writeF64(env.SafeAreaBottom)
+	e.writeF64(env.SafeAreaLeft)
+	e.writeF64(env.KeyboardHeight)
+}
+
 func (e *wireEncoder) writeInputEvent(ev wireInputEvent) {
 	e.writeU8(ev.Tag)
 	switch ev.Tag {
@@ -552,6 +599,7 @@ func (e *wireEncoder) writeInputEvent(ev wireInputEvent) {
 	case wireInputEditControl:
 		e.writeU64(uint64(ev.NodeID))
 		e.writeControlState(ev.State)
+		e.writeU64(ev.EditRevision)
 	case wireInputKey:
 		e.writeOptNodeID(ev.OptNodeID)
 		e.writeStr(ev.Key)
@@ -570,12 +618,6 @@ func (e *wireEncoder) writeInputEvent(ev wireInputEvent) {
 	case wireInputCustomEvent:
 		e.writeU64(uint64(ev.NodeID))
 		e.writeStr(ev.Name)
-		e.writeOptStr(ev.DetailJSON)
-	case wireInputAttributeMutation:
-		e.writeU64(uint64(ev.NodeID))
-		e.writeStr(ev.Name)
-		e.writeOptStr(ev.AttrValue)
-		e.writeStr(ev.EventName)
 		e.writeOptStr(ev.DetailJSON)
 	}
 }
@@ -705,16 +747,28 @@ func (e *wireEncoder) writeVSSResolveRequest(req *wireVSSResolveRequest) {
 	e.writeDialectCapabilities(req.Capabilities)
 }
 
-// ---- Sticky-Error Decoder ----
+// ---- Bounded Sticky-Error Decoder ----
 
 type wireDecoder struct {
-	data []byte
-	pos  int
-	err  error
+	data      []byte
+	pos       int
+	nodesRead int
+	err       error
 }
 
 func newWireDecoder(data []byte) *wireDecoder {
-	return &wireDecoder{data: data}
+	d := &wireDecoder{data: data}
+	if len(data) > wireMaxFrameBytes {
+		d.err = ErrWireLimitExceeded
+	}
+	return d
+}
+
+func (d *wireDecoder) remaining() int {
+	if d.pos >= len(d.data) {
+		return 0
+	}
+	return len(d.data) - d.pos
 }
 
 func (d *wireDecoder) fail(err error) {
@@ -723,19 +777,42 @@ func (d *wireDecoder) fail(err error) {
 	}
 }
 
-func (d *wireDecoder) checkMagic() {
-	if d.u32() != wireMagic && d.err == nil {
-		d.err = errWireInvalidMagic
+func (d *wireDecoder) expectEOF() {
+	if d.err == nil && d.pos != len(d.data) {
+		d.err = ErrWireTrailingBytes
 	}
 }
 
-func (d *wireDecoder) listLen() int {
-	n := d.u32()
-	if d.err != nil {
-		return 0
+func (d *wireDecoder) checkMagic() {
+	if d.u32() != wireMagic && d.err == nil {
+		d.err = ErrWireInvalidMagic
 	}
-	if int(n) > wireMaxListItems {
-		d.fail(errWireLimitExceeded)
+}
+
+// checkListPrealloc validates a declared item count against BOTH the static
+// protocol maximum and the minimum encoded byte budget remaining in the frame
+// BEFORE any Go slice allocation occurs (defeating OOM pre-allocation bombs).
+func (d *wireDecoder) checkListPrealloc(count uint32, maxItems int, minItemWireBytes int) bool {
+	if d.err != nil {
+		return false
+	}
+	if uint64(count) > uint64(maxItems) {
+		d.fail(ErrWireLimitExceeded)
+		return false
+	}
+	if minItemWireBytes > 0 {
+		minBytes := uint64(count) * uint64(minItemWireBytes)
+		if minBytes > uint64(d.remaining()) {
+			d.fail(ErrWireUnexpectedEOF)
+			return false
+		}
+	}
+	return true
+}
+
+func (d *wireDecoder) listLenBounded(maxItems int, minItemWireBytes int) int {
+	n := d.u32()
+	if !d.checkListPrealloc(n, maxItems, minItemWireBytes) {
 		return 0
 	}
 	return int(n)
@@ -746,7 +823,7 @@ func (d *wireDecoder) u8() uint8 {
 		return 0
 	}
 	if d.pos >= len(d.data) {
-		d.err = errWireUnexpectedEOF
+		d.err = ErrWireUnexpectedEOF
 		return 0
 	}
 	v := d.data[d.pos]
@@ -760,8 +837,8 @@ func (d *wireDecoder) u16() uint16 {
 	if d.err != nil {
 		return 0
 	}
-	if d.pos+2 > len(d.data) {
-		d.err = errWireUnexpectedEOF
+	if d.remaining() < 2 {
+		d.err = ErrWireUnexpectedEOF
 		return 0
 	}
 	v := binary.LittleEndian.Uint16(d.data[d.pos : d.pos+2])
@@ -773,8 +850,8 @@ func (d *wireDecoder) u32() uint32 {
 	if d.err != nil {
 		return 0
 	}
-	if d.pos+4 > len(d.data) {
-		d.err = errWireUnexpectedEOF
+	if d.remaining() < 4 {
+		d.err = ErrWireUnexpectedEOF
 		return 0
 	}
 	v := binary.LittleEndian.Uint32(d.data[d.pos : d.pos+4])
@@ -788,8 +865,8 @@ func (d *wireDecoder) u64() uint64 {
 	if d.err != nil {
 		return 0
 	}
-	if d.pos+8 > len(d.data) {
-		d.err = errWireUnexpectedEOF
+	if d.remaining() < 8 {
+		d.err = ErrWireUnexpectedEOF
 		return 0
 	}
 	v := binary.LittleEndian.Uint64(d.data[d.pos : d.pos+8])
@@ -799,22 +876,47 @@ func (d *wireDecoder) u64() uint64 {
 
 func (d *wireDecoder) f64() float64 { return math.Float64frombits(d.u64()) }
 
-func (d *wireDecoder) str() string {
+func (d *wireDecoder) rawBytesBorrowed() []byte {
 	n := d.u32()
+	if d.err != nil {
+		return nil
+	}
+	if uint64(n) > uint64(wireMaxStringBytes) {
+		d.err = ErrWireLimitExceeded
+		return nil
+	}
+	if int(n) > d.remaining() {
+		d.err = ErrWireUnexpectedEOF
+		return nil
+	}
+	s := d.data[d.pos : d.pos+int(n)]
+	d.pos += int(n)
+	return s
+}
+
+func (d *wireDecoder) optBytes() []byte {
+	if d.u8() == 0 || d.err != nil {
+		return nil
+	}
+	raw := d.rawBytesBorrowed()
+	if d.err != nil {
+		return nil
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	return out
+}
+
+func (d *wireDecoder) str() string {
+	raw := d.rawBytesBorrowed()
 	if d.err != nil {
 		return ""
 	}
-	if int(n) > wireMaxStringBytes {
-		d.err = errWireLimitExceeded
+	if !utf8.Valid(raw) {
+		d.fail(ErrWireInvalidUTF8)
 		return ""
 	}
-	if d.pos+int(n) > len(d.data) {
-		d.err = errWireUnexpectedEOF
-		return ""
-	}
-	s := string(d.data[d.pos : d.pos+int(n)])
-	d.pos += int(n)
-	return s
+	return string(raw)
 }
 
 func (d *wireDecoder) optStr() *string {
@@ -862,7 +964,7 @@ func (d *wireDecoder) optF64() *float64 {
 }
 
 func (d *wireDecoder) strList() []string {
-	n := d.listLen()
+	n := d.listLenBounded(wireMaxListItems, 4)
 	if n == 0 {
 		return nil
 	}
@@ -884,7 +986,7 @@ func (d *wireDecoder) optStrList() (bool, []string) {
 }
 
 func (d *wireDecoder) kvList() []wireKV {
-	n := d.listLen()
+	n := d.listLenBounded(wireMaxListItems, 8)
 	if n == 0 {
 		return nil
 	}
@@ -926,25 +1028,30 @@ func (d *wireDecoder) controlState() wireControlState {
 	case wireControlColor:
 		cs.Color = d.str()
 	default:
-		d.fail(errWireInvalidTag)
+		d.fail(ErrWireInvalidTag)
 	}
 	return cs
 }
 
 func (d *wireDecoder) fontFace() wireFontFacePayload {
-	return wireFontFacePayload{
-		Family:        d.str(),
-		SourceURL:     d.optStr(),
-		Weight:        d.u16(),
-		Style:         d.u8(),
-		Display:       d.u8(),
-		Data:          d.optStr(),
-		FileExtension: d.optStr(),
+	ff := wireFontFacePayload{
+		NodeID:    NodeID(d.u64()),
+		Family:    d.str(),
+		Weight:    d.u16(),
+		Style:     d.u8(),
+		Display:   d.u8(),
+		SrcURL:    d.optStr(),
+		FontBytes: d.optBytes(),
 	}
+	if d.err == nil && (ff.Style > uint8(FontStyleOblique) || ff.Display > uint8(FontDisplayOptional)) {
+		d.fail(ErrWireInvalidTag)
+	}
+	return ff
 }
 
 func (d *wireDecoder) fontFaces() []wireFontFacePayload {
-	n := d.listLen()
+	// Min encoded FontFacePayload: 8(id)+4(family)+2(weight)+1(style)+1(display)+1(opt_src)+1(opt_bytes) = 18 bytes.
+	n := d.listLenBounded(wireMaxListItems, 18)
 	if n == 0 {
 		return nil
 	}
@@ -959,7 +1066,8 @@ func (d *wireDecoder) fontFaces() []wireFontFacePayload {
 }
 
 func (d *wireDecoder) vssDiagnostics() []wireVSSDiagnostic {
-	n := d.listLen()
+	// Min encoded diagnostic: 1(severity)+4(msg len) = 5 bytes.
+	n := d.listLenBounded(wireMaxListItems, 5)
 	if n == 0 {
 		return nil
 	}
@@ -973,7 +1081,8 @@ func (d *wireDecoder) vssDiagnostics() []wireVSSDiagnostic {
 	return out
 }
 
-// readSubtreeNode decodes a SubtreeNode iteratively in pre-order (safe at 2,500+ depth).
+// readSubtreeNode decodes a SubtreeNode iteratively in pre-order (safe at 2,500+ depth),
+// enforcing aggregate tree node budgets and remaining-byte pre-allocation checks.
 func (d *wireDecoder) readSubtreeNode() (*wireSubtreeNode, error) {
 	type frame struct {
 		node     *wireSubtreeNode
@@ -981,12 +1090,15 @@ func (d *wireDecoder) readSubtreeNode() (*wireSubtreeNode, error) {
 		filled   int
 	}
 	var stack []frame
-	nodesRead := 0
+	pendingChildren := 0
 
 	for {
-		nodesRead++
-		if nodesRead > wireMaxTreeNodes {
-			d.fail(errWireLimitExceeded)
+		if len(stack) > 0 {
+			pendingChildren--
+		}
+		d.nodesRead++
+		if d.nodesRead > wireMaxTreeNodes {
+			d.fail(ErrWireLimitExceeded)
 			return nil, d.err
 		}
 		node := &wireSubtreeNode{
@@ -998,15 +1110,38 @@ func (d *wireDecoder) readSubtreeNode() (*wireSubtreeNode, error) {
 			ControlState:      d.controlState(),
 			InteractionStates: d.u32(),
 		}
+		if d.err == nil && node.Kind > wireNodeKindTemplate {
+			d.fail(ErrWireInvalidTag)
+			return nil, d.err
+		}
 		node.HasResolvedStyles, node.ResolvedStyles = d.optStrList()
-		childCount := d.listLen()
+		rawChildCount := d.u32()
 		if d.err != nil {
+			return nil, d.err
+		}
+
+		// Validate childCount against BOTH aggregate remaining node budget AND
+		// remaining wire byte budget BEFORE allocating node.Children.
+		remainingNodeBudget := wireMaxTreeNodes - d.nodesRead
+		if uint64(rawChildCount) > uint64(remainingNodeBudget) {
+			d.fail(ErrWireLimitExceeded)
+			return nil, d.err
+		}
+		childCount := int(rawChildCount)
+		totalPending := pendingChildren + childCount
+		if totalPending > remainingNodeBudget {
+			d.fail(ErrWireLimitExceeded)
+			return nil, d.err
+		}
+		if uint64(totalPending)*uint64(wireMinSubtreeNodeBytes) > uint64(d.remaining()) {
+			d.fail(ErrWireUnexpectedEOF)
 			return nil, d.err
 		}
 
 		if childCount > 0 {
 			node.Children = make([]*wireSubtreeNode, childCount)
 			stack = append(stack, frame{node: node, expected: childCount})
+			pendingChildren = totalPending
 			continue
 		}
 
@@ -1055,6 +1190,7 @@ func (d *wireDecoder) renderOp() wireRenderOp {
 	case wireOpSetControlState:
 		op.NodeID = NodeID(d.u64())
 		op.ControlState = d.controlState()
+		op.AcknowledgedEditRevision = d.u64()
 	case wireOpSetFocus:
 		op.FocusNodeID = d.optNodeID()
 	case wireOpSetInteractionStates:
@@ -1068,20 +1204,24 @@ func (d *wireDecoder) renderOp() wireRenderOp {
 	case wireOpScrollIntoView:
 		op.NodeID = NodeID(d.u64())
 		op.ScrollAnchor = d.u8()
+		if d.err == nil && op.ScrollAnchor > uint8(ScrollAnchorNearest) {
+			d.fail(ErrWireInvalidTag)
+			return op
+		}
 		op.Animated = d.bool()
 	case wireOpSetResolvedStyles:
 		op.NodeID = NodeID(d.u64())
 		op.HasResolvedStyles, op.ResolvedStyles = d.optStrList()
 	case wireOpSetInternedStyles:
 		op.NodeID = NodeID(d.u64())
-		if n := d.listLen(); n > 0 {
+		if n := d.listLenBounded(wireMaxListItems, 4); n > 0 {
 			op.StyleIndices = make([]uint32, n)
 			for i := range op.StyleIndices {
 				op.StyleIndices[i] = d.u32()
 			}
 		}
 	default:
-		d.fail(errWireInvalidTag)
+		d.fail(ErrWireInvalidTag)
 	}
 	return op
 }
@@ -1094,7 +1234,7 @@ func (d *wireDecoder) readRenderCommit() (wireRenderCommit, error) {
 		TimestampNS: d.u64(),
 		StyleTable:  d.strList(),
 	}
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxCommitOps, 2); n > 0 {
 		c.Ops = make([]wireRenderOp, n)
 		for i := range c.Ops {
 			c.Ops[i] = d.renderOp()
@@ -1103,11 +1243,12 @@ func (d *wireDecoder) readRenderCommit() (wireRenderCommit, error) {
 			}
 		}
 	}
+	d.expectEOF()
 	return c, d.err
 }
 
 func (d *wireDecoder) readNavigationEvent() (wireNavigationEvent, error) {
-	return wireNavigationEvent{
+	ev := wireNavigationEvent{
 		TabID:            TabID(d.u64()),
 		Kind:             d.u8(),
 		URL:              d.str(),
@@ -1115,17 +1256,21 @@ func (d *wireDecoder) readNavigationEvent() (wireNavigationEvent, error) {
 		EntryIndex:       d.i32(),
 		EntryKey:         d.str(),
 		PresentationHint: d.u8(),
-	}, d.err
+	}
+	d.expectEOF()
+	return ev, d.err
 }
 
 func (d *wireDecoder) readNavigationFailure() (wireNavigationFailure, error) {
-	return wireNavigationFailure{
+	f := wireNavigationFailure{
 		TabID:      TabID(d.u64()),
 		URL:        d.str(),
 		Message:    d.str(),
 		StatusCode: d.optI32(),
 		IsOffline:  d.bool(),
-	}, d.err
+	}
+	d.expectEOF()
+	return f, d.err
 }
 
 func (d *wireDecoder) readConnectionState() (wireConnectionState, error) {
@@ -1135,36 +1280,67 @@ func (d *wireDecoder) readConnectionState() (wireConnectionState, error) {
 	case 3:
 		s.Disconnect = d.optStr()
 	case 4:
-		f, _ := d.readNavigationFailure()
+		f := wireNavigationFailure{
+			TabID:      TabID(d.u64()),
+			URL:        d.str(),
+			Message:    d.str(),
+			StatusCode: d.optI32(),
+			IsOffline:  d.bool(),
+		}
 		s.Error = &f
 	default:
-		d.fail(errWireInvalidTag)
+		d.fail(ErrWireInvalidTag)
 	}
+	d.expectEOF()
 	return s, d.err
 }
 
 func (d *wireDecoder) readDialogRequest() (wireDialogRequest, error) {
-	return wireDialogRequest{
+	req := wireDialogRequest{
 		ID:          d.u64(),
 		TabID:       TabID(d.u64()),
 		Kind:        d.u8(),
 		Message:     d.str(),
 		DefaultText: d.str(),
-	}, d.err
+	}
+	d.expectEOF()
+	return req, d.err
 }
 
 func (d *wireDecoder) readDialogResponse() (wireDialogResponse, error) {
-	return wireDialogResponse{
+	resp := wireDialogResponse{
 		Accepted: d.bool(),
 		Text:     d.optStr(),
-	}, d.err
+	}
+	d.expectEOF()
+	return resp, d.err
 }
 
 func (d *wireDecoder) readConsoleEvent() (wireConsoleEvent, error) {
-	return wireConsoleEvent{
+	ev := wireConsoleEvent{
 		Level:   d.u8(),
 		Message: d.str(),
-	}, d.err
+	}
+	d.expectEOF()
+	return ev, d.err
+}
+
+func (d *wireDecoder) readFontFacePayload() (wireFontFacePayload, error) {
+	ff := d.fontFace()
+	d.expectEOF()
+	return ff, d.err
+}
+
+func (d *wireDecoder) readCSSEnv() (CSSEnv, error) {
+	env := CSSEnv{
+		SafeAreaTop:    d.f64(),
+		SafeAreaRight:  d.f64(),
+		SafeAreaBottom: d.f64(),
+		SafeAreaLeft:   d.f64(),
+		KeyboardHeight: d.f64(),
+	}
+	d.expectEOF()
+	return env, d.err
 }
 
 func (d *wireDecoder) readInputEvent() (wireInputEvent, error) {
@@ -1178,6 +1354,7 @@ func (d *wireDecoder) readInputEvent() (wireInputEvent, error) {
 	case wireInputEditControl:
 		ev.NodeID = NodeID(d.u64())
 		ev.State = d.controlState()
+		ev.EditRevision = d.u64()
 	case wireInputKey:
 		ev.OptNodeID = d.optNodeID()
 		ev.Key = d.str()
@@ -1187,6 +1364,10 @@ func (d *wireDecoder) readInputEvent() (wireInputEvent, error) {
 	case wireInputIME:
 		ev.NodeID = NodeID(d.u64())
 		ev.IMEPhase = d.u8()
+		if d.err == nil && ev.IMEPhase > uint8(IMEPhaseCancel) {
+			d.fail(ErrWireInvalidTag)
+			return ev, d.err
+		}
 		ev.Text = d.str()
 	case wireInputFocus:
 		ev.OptNodeID = d.optNodeID()
@@ -1197,31 +1378,27 @@ func (d *wireDecoder) readInputEvent() (wireInputEvent, error) {
 		ev.NodeID = NodeID(d.u64())
 		ev.Name = d.str()
 		ev.DetailJSON = d.optStr()
-	case wireInputAttributeMutation:
-		ev.NodeID = NodeID(d.u64())
-		ev.Name = d.str()
-		ev.AttrValue = d.optStr()
-		ev.EventName = d.str()
-		ev.DetailJSON = d.optStr()
 	default:
-		d.fail(errWireInvalidTag)
+		d.fail(ErrWireInvalidTag)
 	}
 	return ev, d.err
 }
 
 func (d *wireDecoder) readClientProfile() (wireClientProfile, error) {
-	return wireClientProfile{
+	p := wireClientProfile{
 		Dialect:   d.str(),
 		MediaType: d.str(),
 		Params:    d.kvList(),
-	}, d.err
+	}
+	d.expectEOF()
+	return p, d.err
 }
 
 func (d *wireDecoder) readEnvelopeResult() (wireEnvelopeResult, error) {
 	var res wireEnvelopeResult
 	res.Root, _ = d.readSubtreeNode()
 	res.Title = d.optStr()
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxListItems, 6); n > 0 {
 		res.StylesheetLinks = make([]wireStylesheetLink, n)
 		for i := range res.StylesheetLinks {
 			res.StylesheetLinks[i] = wireStylesheetLink{
@@ -1229,50 +1406,65 @@ func (d *wireDecoder) readEnvelopeResult() (wireEnvelopeResult, error) {
 				MediaType:  d.optStr(),
 				MediaQuery: d.optStr(),
 			}
+			if d.err != nil {
+				return res, d.err
+			}
 		}
 	}
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxListItems, 5); n > 0 {
 		res.InlineStyles = make([]wireInlineStyleBlock, n)
 		for i := range res.InlineStyles {
 			res.InlineStyles[i] = wireInlineStyleBlock{
 				MediaType: d.optStr(),
 				Body:      d.str(),
 			}
+			if d.err != nil {
+				return res, d.err
+			}
 		}
 	}
 	res.FontFaces = d.fontFaces()
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxListItems, 2+wireMinSubtreeNodeBytes); n > 0 {
 		res.LifecycleTemplates = make([]wireLifecycleTemplate, n)
 		for i := range res.LifecycleTemplates {
 			k := d.u8()
 			p := d.u8()
 			node, _ := d.readSubtreeNode()
+			if d.err != nil {
+				return res, d.err
+			}
 			res.LifecycleTemplates[i] = wireLifecycleTemplate{Kind: k, Presentation: p, Node: node}
 		}
 	}
+	d.expectEOF()
 	return res, d.err
 }
 
 func (d *wireDecoder) readVSSParsedStylesheet() (wireVSSParsedStylesheet, error) {
 	d.checkMagic()
-	return wireVSSParsedStylesheet{
+	out := wireVSSParsedStylesheet{
 		ItemCount:   d.u32(),
 		TotalRules:  d.u32(),
 		FontFaces:   d.fontFaces(),
 		Diagnostics: d.vssDiagnostics(),
-	}, d.err
+	}
+	d.expectEOF()
+	return out, d.err
 }
 
 func (d *wireDecoder) readVSSInlineStyleResult() (wireVSSInlineStyleResult, error) {
 	d.checkMagic()
 	var out wireVSSInlineStyleResult
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxListItems, 8); n > 0 {
 		out.CustomProperties = make([]VSSCustomProperty, n)
 		for i := range out.CustomProperties {
 			out.CustomProperties[i] = VSSCustomProperty{Name: d.str(), Value: d.str()}
+			if d.err != nil {
+				return out, d.err
+			}
 		}
 	}
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxListItems, 1); n > 0 {
 		out.Statements = make([]VSSRuleStatement, n)
 		for i := range out.Statements {
 			switch d.u8() {
@@ -1281,24 +1473,25 @@ func (d *wireDecoder) readVSSInlineStyleResult() (wireVSSInlineStyleResult, erro
 			case 1:
 				out.Statements[i] = VSSRuleStatement{Statement: d.str()}
 			default:
-				d.fail(errWireInvalidTag)
+				d.fail(ErrWireInvalidTag)
 				return out, d.err
 			}
 		}
 	}
 	out.Diagnostics = d.vssDiagnostics()
+	d.expectEOF()
 	return out, d.err
 }
 
 func (d *wireDecoder) readVSSResolveResult() (wireVSSResolveResult, error) {
 	d.checkMagic()
 	out := wireVSSResolveResult{StyleTable: d.strList()}
-	if n := d.listLen(); n > 0 {
+	if n := d.listLenBounded(wireMaxListItems, 12); n > 0 {
 		out.NodeStyles = make([]wireVSSNodeStyleEntry, n)
 		for i := range out.NodeStyles {
 			nid := NodeID(d.u64())
 			var indices []uint32
-			if m := d.listLen(); m > 0 {
+			if m := d.listLenBounded(wireMaxListItems, 4); m > 0 {
 				indices = make([]uint32, m)
 				for j := range indices {
 					indices[j] = d.u32()
@@ -1312,15 +1505,18 @@ func (d *wireDecoder) readVSSResolveResult() (wireVSSResolveResult, error) {
 	}
 	out.FontFaces = d.fontFaces()
 	out.Diagnostics = d.vssDiagnostics()
+	d.expectEOF()
 	return out, d.err
 }
 
 func (d *wireDecoder) readTabHistory() (wireTabHistory, error) {
-	return wireTabHistory{
+	h := wireTabHistory{
 		CurrentIndex:     d.i32(),
 		HistoryBaseIndex: d.i32(),
 		URLs:             d.strList(),
-	}, d.err
+	}
+	d.expectEOF()
+	return h, d.err
 }
 
 func (d *wireDecoder) readElementDefinitionSpec() ElementDefinitionSpec {
@@ -1336,8 +1532,8 @@ func (d *wireDecoder) readElementDefinitionSpec() ElementDefinitionSpec {
 		JSMethods:                d.strList(),
 		DispatchedEvents:         d.strList(),
 	}
-	if spec.ControlStateSchema > ControlStateSchemaColor {
-		d.fail(errWireInvalidTag)
+	if d.err == nil && spec.ControlStateSchema > ControlStateSchemaColor {
+		d.fail(ErrWireInvalidTag)
 	}
 	return spec
 }
@@ -1349,7 +1545,8 @@ func (d *wireDecoder) readDialectManifest() (DialectManifest, error) {
 		ContentType:  d.str(),
 		VSSMediaType: d.str(),
 	}
-	if n := d.listLen(); n > 0 {
+	// Min encoded ElementDefinitionSpec: 2 strs (8B) + 5 strLists (20B) + 2 bools (2B) + 1 u8 (1B) = 31 bytes.
+	if n := d.listLenBounded(wireMaxListItems, 31); n > 0 {
 		m.Elements = make([]ElementDefinitionSpec, n)
 		for i := range m.Elements {
 			m.Elements[i] = d.readElementDefinitionSpec()
@@ -1361,28 +1558,35 @@ func (d *wireDecoder) readDialectManifest() (DialectManifest, error) {
 	m.Modifiers = d.strList()
 	m.NativeFunctions = d.strList()
 	m.CapabilityIDs = d.strList()
+	d.expectEOF()
 	return m, d.err
 }
 
 func (d *wireDecoder) readDevToolsOptions() (DevToolsOptions, error) {
-	return DevToolsOptions{
+	o := DevToolsOptions{
 		Enabled:   d.bool(),
 		Host:      d.str(),
 		Port:      d.u16(),
 		EnableMCP: d.bool(),
 		MCPPort:   d.u16(),
-	}, d.err
+	}
+	d.expectEOF()
+	return o, d.err
 }
 
 func (d *wireDecoder) readDevToolsInfo() (DevToolsInfo, error) {
-	return DevToolsInfo{
+	info := DevToolsInfo{
 		Active:       d.bool(),
 		InspectorURL: d.str(),
 		FrontendURL:  d.str(),
 		MCPURL:       d.str(),
 		Port:         d.u16(),
-	}, d.err
+	}
+	d.expectEOF()
+	return info, d.err
 }
+
+// ---- Exported FYRE_WIRE_V1 Codecs (crane-mock v0.3.0 / TCK Conformance) ----
 
 // EncodeDialectManifest encodes m into the framed FYRE_WIRE_V1 binary format.
 func EncodeDialectManifest(m DialectManifest) []byte {
@@ -1396,6 +1600,125 @@ func DecodeDialectManifest(data []byte) (DialectManifest, error) {
 	return newWireDecoder(data).readDialectManifest()
 }
 
+// DecodeRenderCommitWire decodes a framed FYRE_WIRE_V1 RenderCommit payload
+// with full v0.3.0 bounds, UTF-8, tag, and exact-length verification.
+func DecodeRenderCommitWire(data []byte) (RenderCommit, error) {
+	wc, err := newWireDecoder(data).readRenderCommit()
+	if err != nil {
+		return RenderCommit{}, err
+	}
+	return renderCommitFromWire(wc), nil
+}
+
+// EncodeInputEventWire encodes a unidirectional InputEvent (tags 0..6) into FYRE_WIRE_V1 bytes.
+func EncodeInputEventWire(ev InputEvent) ([]byte, error) {
+	wev, ok := inputEventToWire(ev)
+	if !ok {
+		return nil, ErrWireInvalidTag
+	}
+	if wev.Tag == wireInputIME && wev.IMEPhase > uint8(IMEPhaseCancel) {
+		return nil, ErrWireInvalidTag
+	}
+	enc := newWireEncoder(64)
+	enc.writeInputEvent(wev)
+	return enc.bytes(), nil
+}
+
+// DecodeInputEventWire decodes a single FYRE_WIRE_V1 InputEvent (tags 0..6 only).
+func DecodeInputEventWire(data []byte) (InputEvent, error) {
+	d := newWireDecoder(data)
+	wev, err := d.readInputEvent()
+	if err != nil {
+		return nil, err
+	}
+	d.expectEOF()
+	if d.err != nil {
+		return nil, d.err
+	}
+	ev, ok := inputEventFromWire(wev)
+	if !ok {
+		return nil, ErrWireInvalidTag
+	}
+	return ev, nil
+}
+
+// DecodeInputEventBundleWire decodes a TCK InputEventBundle framed as
+// `u32 count` followed by `count` length-prefixed (`u32 len + bytes`) InputEvents.
+func DecodeInputEventBundleWire(data []byte) ([]InputEvent, error) {
+	d := newWireDecoder(data)
+	n := d.listLenBounded(wireMaxListItems, 6)
+	if d.err != nil {
+		return nil, d.err
+	}
+	out := make([]InputEvent, 0, n)
+	for i := 0; i < n; i++ {
+		frame := d.rawBytesBorrowed()
+		if d.err != nil {
+			return nil, d.err
+		}
+		ev, err := DecodeInputEventWire(frame)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	d.expectEOF()
+	if d.err != nil {
+		return nil, d.err
+	}
+	return out, nil
+}
+
+// EncodeFontFacePayloadWire encodes a CRANE_EVENT_FONT_FACE (kind=7) payload.
+func EncodeFontFacePayloadWire(ff FontFacePayload) []byte {
+	enc := newWireEncoder(128 + len(ff.FontBytes))
+	var srcCopy *string
+	if ff.SrcURL != nil {
+		s := *ff.SrcURL
+		srcCopy = &s
+	}
+	enc.writeFontFacePayload(wireFontFacePayload{
+		NodeID:    ff.NodeID,
+		Family:    ff.Family,
+		Weight:    ff.Weight,
+		Style:     uint8(ff.Style),
+		Display:   uint8(ff.Display),
+		SrcURL:    srcCopy,
+		FontBytes: ff.FontBytes,
+	})
+	return enc.bytes()
+}
+
+// DecodeFontFacePayloadWire decodes a CRANE_EVENT_FONT_FACE (kind=7) payload,
+// treating FontBytes as raw binary bytes (NOT UTF-8 validated).
+func DecodeFontFacePayloadWire(data []byte) (FontFacePayload, error) {
+	w, err := newWireDecoder(data).readFontFacePayload()
+	if err != nil {
+		return FontFacePayload{}, err
+	}
+	return FontFacePayload{
+		NodeID:    w.NodeID,
+		Family:    w.Family,
+		Weight:    w.Weight,
+		Style:     FontStyle(w.Style),
+		Display:   FontDisplay(w.Display),
+		SrcURL:    w.SrcURL,
+		FontBytes: w.FontBytes,
+	}, nil
+}
+
+// EncodeCSSEnvWire encodes physical TRBL safe-area insets and keyboard height (40 bytes).
+func EncodeCSSEnvWire(env CSSEnv) []byte {
+	enc := newWireEncoder(40)
+	enc.writeCSSEnv(env)
+	return enc.bytes()
+}
+
+// DecodeCSSEnvWire decodes a 40-byte physical TRBL CSSEnv wire payload.
+func DecodeCSSEnvWire(data []byte) (CSSEnv, error) {
+	return newWireDecoder(data).readCSSEnv()
+}
+
 // ---- Go <-> Wire Model Conversions (Iterative, Zero Recursion) ----
 
 func controlStateToWire(cs *ControlState) wireControlState {
@@ -1404,7 +1727,12 @@ func controlStateToWire(cs *ControlState) wireControlState {
 	}
 	switch cs.Kind {
 	case ControlStateText:
-		return wireControlState{Tag: wireControlText, Text: cs.Text}
+		return wireControlState{
+			Tag:            wireControlText,
+			Text:           cs.Text,
+			SelectionStart: cloneInt32Ptr(cs.SelectionStart),
+			SelectionEnd:   cloneInt32Ptr(cs.SelectionEnd),
+		}
 	case ControlStateBool:
 		return wireControlState{Tag: wireControlChecked, Checked: cs.Bool}
 	case ControlStateNumber:
@@ -1419,6 +1747,14 @@ func controlStateToWire(cs *ControlState) wireControlState {
 		sel := make([]string, len(cs.Selection))
 		copy(sel, cs.Selection)
 		return wireControlState{Tag: wireControlSelection, Selection: sel}
+	case ControlStateDate:
+		return wireControlState{Tag: wireControlDate, Date: cs.Date}
+	case ControlStateMultiDate:
+		dates := make([]string, len(cs.Dates))
+		copy(dates, cs.Dates)
+		return wireControlState{Tag: wireControlMultiDate, MultiDate: dates}
+	case ControlStateColor:
+		return wireControlState{Tag: wireControlColor, Color: cs.Color}
 	default:
 		return wireControlState{Tag: wireControlNone}
 	}
@@ -1427,7 +1763,12 @@ func controlStateToWire(cs *ControlState) wireControlState {
 func controlStateFromWire(cs wireControlState) *ControlState {
 	switch cs.Tag {
 	case wireControlText:
-		v := TextControlState(cs.Text)
+		v := ControlState{
+			Kind:           ControlStateText,
+			Text:           cs.Text,
+			SelectionStart: cloneInt32Ptr(cs.SelectionStart),
+			SelectionEnd:   cloneInt32Ptr(cs.SelectionEnd),
+		}
 		return &v
 	case wireControlChecked:
 		v := BoolControlState(cs.Checked)
@@ -1439,13 +1780,15 @@ func controlStateFromWire(cs wireControlState) *ControlState {
 		v := NumberControlState(cs.NumericValue, cs.NumericMin, cs.NumericMax, cs.NumericStep)
 		return &v
 	case wireControlDate:
-		v := TextControlState(cs.Date)
+		v := ControlState{Kind: ControlStateDate, Text: cs.Date, Date: cs.Date}
 		return &v
 	case wireControlMultiDate:
-		v := SelectionControlState(cs.MultiDate...)
+		dates := make([]string, len(cs.MultiDate))
+		copy(dates, cs.MultiDate)
+		v := ControlState{Kind: ControlStateMultiDate, Selection: append([]string(nil), dates...), Dates: dates}
 		return &v
 	case wireControlColor:
-		v := TextControlState(cs.Color)
+		v := ControlState{Kind: ControlStateColor, Text: cs.Color, Color: cs.Color}
 		return &v
 	default:
 		return nil
@@ -1622,7 +1965,12 @@ func inputEventToWire(ev InputEvent) (wireInputEvent, bool) {
 	case ActivateEvent:
 		return wireInputEvent{Tag: wireInputActivate, NodeID: e.NodeID}, true
 	case EditControlEvent:
-		return wireInputEvent{Tag: wireInputEditControl, NodeID: e.NodeID, State: controlStateToWire(&e.State)}, true
+		return wireInputEvent{
+			Tag:          wireInputEditControl,
+			NodeID:       e.NodeID,
+			State:        controlStateToWire(&e.State),
+			EditRevision: e.EditRevision,
+		}, true
 	case KeyPressEvent:
 		var optID *NodeID
 		if e.NodeID != 0 {
@@ -1642,7 +1990,17 @@ func inputEventToWire(ev InputEvent) (wireInputEvent, bool) {
 		if e.Meta {
 			mods |= 1 << 3
 		}
-		return wireInputEvent{Tag: wireInputKey, OptNodeID: optID, Key: e.Key, Code: e.Code, IsDown: true, Modifiers: mods}, true
+		if e.Repeat {
+			mods |= 1 << 4
+		}
+		return wireInputEvent{
+			Tag:       wireInputKey,
+			OptNodeID: optID,
+			Key:       e.Key,
+			Code:      e.Code,
+			IsDown:    e.IsDown,
+			Modifiers: mods,
+		}, true
 	case FocusChangedEvent:
 		var optID *NodeID
 		if e.NodeID != 0 {
@@ -1661,25 +2019,6 @@ func inputEventToWire(ev InputEvent) (wireInputEvent, bool) {
 			detail = &d
 		}
 		return wireInputEvent{Tag: wireInputCustomEvent, NodeID: e.NodeID, Name: e.Name, DetailJSON: detail}, true
-	case AttributeMutationEvent:
-		var detail *string
-		if e.Detail != "" {
-			d := e.Detail
-			detail = &d
-		}
-		var val *string
-		if e.Value != nil {
-			v := *e.Value
-			val = &v
-		}
-		return wireInputEvent{
-			Tag:        wireInputAttributeMutation,
-			NodeID:     e.NodeID,
-			Name:       e.Name,
-			AttrValue:  val,
-			EventName:  e.EventName,
-			DetailJSON: detail,
-		}, true
 	default:
 		return wireInputEvent{}, false
 	}
@@ -1691,9 +2030,9 @@ func inputEventFromWire(w wireInputEvent) (InputEvent, bool) {
 		return ActivateEvent{NodeID: w.NodeID}, true
 	case wireInputEditControl:
 		if cs := controlStateFromWire(w.State); cs != nil {
-			return EditControlEvent{NodeID: w.NodeID, State: *cs}, true
+			return EditControlEvent{NodeID: w.NodeID, State: *cs, EditRevision: w.EditRevision}, true
 		}
-		return EditControlEvent{NodeID: w.NodeID}, true
+		return EditControlEvent{NodeID: w.NodeID, EditRevision: w.EditRevision}, true
 	case wireInputKey:
 		var nid NodeID
 		if w.OptNodeID != nil {
@@ -1703,10 +2042,12 @@ func inputEventFromWire(w wireInputEvent) (InputEvent, bool) {
 			NodeID: nid,
 			Key:    w.Key,
 			Code:   w.Code,
+			IsDown: w.IsDown,
 			Shift:  (w.Modifiers & (1 << 0)) != 0,
 			Ctrl:   (w.Modifiers & (1 << 1)) != 0,
 			Alt:    (w.Modifiers & (1 << 2)) != 0,
 			Meta:   (w.Modifiers & (1 << 3)) != 0,
+			Repeat: (w.Modifiers & (1 << 4)) != 0,
 		}, true
 	case wireInputFocus:
 		var nid NodeID
@@ -1724,23 +2065,6 @@ func inputEventFromWire(w wireInputEvent) (InputEvent, bool) {
 			detail = *w.DetailJSON
 		}
 		return CustomEvent{NodeID: w.NodeID, Name: w.Name, Detail: detail}, true
-	case wireInputAttributeMutation:
-		detail := ""
-		if w.DetailJSON != nil {
-			detail = *w.DetailJSON
-		}
-		var val *string
-		if w.AttrValue != nil {
-			v := *w.AttrValue
-			val = &v
-		}
-		return AttributeMutationEvent{
-			NodeID:    w.NodeID,
-			Name:      w.Name,
-			Value:     val,
-			EventName: w.EventName,
-			Detail:    detail,
-		}, true
 	default:
 		return nil, false
 	}

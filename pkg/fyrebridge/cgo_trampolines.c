@@ -231,6 +231,10 @@ crane_mock_host_t *fyre_host_create(
     return crane_mock_host_create(&opts);
 }
 
+void fyre_host_clear_delegate(crane_mock_host_t *host) {
+    crane_mock_host_set_delegate(host, NULL, NULL);
+}
+
 void fyre_host_set_input_hook(crane_mock_host_t *host, uintptr_t hook_handle) {
     if (hook_handle != 0) {
         crane_mock_host_set_input_hook(host, fyre_input_hook_trampoline, (void *)hook_handle, fyre_destroy_handle_trampoline);
@@ -555,6 +559,21 @@ void fyre_host_emit_navigation(
     const uint8_t *nav_ptr, size_t nav_len
 ) {
     crane_mock_host_emit_navigation(host, make_bytes(nav_ptr, nav_len));
+}
+
+void fyre_host_emit_font_face(
+    crane_mock_host_t *host,
+    const uint8_t *ff_ptr, size_t ff_len
+) {
+    crane_mock_host_emit_font_face(host, make_bytes(ff_ptr, ff_len));
+}
+
+void fyre_host_set_css_env(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    const uint8_t *env_ptr, size_t env_len
+) {
+    crane_mock_host_set_css_env(host, tab_id, make_bytes(env_ptr, env_len));
 }
 
 /* ---- GeometrySnapshot C ABI Wrapper ---- */

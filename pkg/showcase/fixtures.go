@@ -6,8 +6,8 @@ import (
 	"html"
 	"strings"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
-	"dev.fyre.bubbletea/pkg/fyrebubbletea"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebubbletea"
 )
 
 var demoMediaDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(fyrebubbletea.MakeDemoGradientPNGBytes(32, 16))
@@ -456,7 +456,7 @@ func RenderFormsVML(st *ShowcaseState, _ fyrebridge.ClientProfile) string {
 	return fmt.Sprintf(`<!doctype bubbletea+vml>
 <vml>
   <head>
-    <title>Two-Way Form Controls</title>
+    <title>Reactive Form Controls</title>
   </head>
   <body>
     <HStack split="true" spacing="2">

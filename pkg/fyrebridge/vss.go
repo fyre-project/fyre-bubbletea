@@ -117,6 +117,18 @@ func (c *SupportsCache) wrapProbe(caps *DialectCapabilities) cgoSupportsProbeFun
 		return probe
 	}
 	return func(normalizedQuery string) bool {
+		// Bare zero-argument presence checks like `Border()` resolve directly
+		// from SupportedModifiers when present (matching VSS 1.1.0 @supports
+		// modifier presence checks without invoking the signature probe).
+		if strings.HasSuffix(normalizedQuery, ")") {
+			if open := strings.IndexByte(normalizedQuery, '('); open > 0 {
+				args := strings.TrimSpace(normalizedQuery[open+1 : len(normalizedQuery)-1])
+				if args == "" && len(caps.SupportedModifiers) > 0 {
+					modName := strings.TrimSpace(normalizedQuery[:open])
+					return caps.SupportedModifiers[modName]
+				}
+			}
+		}
 		key := "sig:" + normalizedQuery
 		c.mu.RLock()
 		v, ok := c.cache[key]
@@ -716,6 +728,7 @@ func classifySingleVSSDiagnostic(severity uint8, msg string) Diagnostic {
 		code = "VSS_MAX_NESTING"
 	case strings.Contains(msg, "maximum expanded modifier length") ||
 		strings.Contains(msg, "exceeded maximum length") ||
+		strings.Contains(msg, "expansion step budget") ||
 		strings.Contains(msg, "substitution depth"):
 		code = "VSS_VAR_BUDGET_EXCEEDED"
 	case strings.Contains(msg, "unsafe or invalid VSS stylesheet href"):

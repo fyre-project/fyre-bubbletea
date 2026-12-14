@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
-	"dev.fyre.bubbletea/pkg/fyrebubbletea"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebubbletea"
 )
 
 // DefaultLifecycleCacheDir returns the default Tier 2 per-origin lifecycle
@@ -662,7 +662,7 @@ func (c *ShowcaseController) handleControlEdit(domID string, state fyrebridge.Co
 			c.mu.Unlock()
 		}
 
-	// /forms live two-way echo via atomic SetTextOp (keeps focus on the active input!)
+	// /forms live unidirectional EditControlEvent echo via atomic SetTextOp (keeps focus on the active input!)
 	case "form-name":
 		c.mu.Lock()
 		c.state.FormName = state.Text

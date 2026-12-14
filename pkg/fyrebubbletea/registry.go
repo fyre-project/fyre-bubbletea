@@ -9,7 +9,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // ElementDescriptor describes a built-in or custom Bubble Tea VML element for
@@ -51,19 +51,20 @@ type ElementRenderer func(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 // NativeFunction is an invocable JS->Native function registered on ElementRegistry.
 type NativeFunction func(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID, argJSON string) (string, error)
 
-// reservedEnvelopeTags cannot be overridden by custom elements (matching `crane-mock`).
+// reservedEnvelopeTags cannot be overridden by custom elements (matching `crane-mock` & client-spec v1.2.0).
 var reservedEnvelopeTags = map[string]bool{
-	"vml":    true,
-	"head":   true,
-	"body":   true,
-	"script": true,
-	"style":  true,
-	"link":   true,
-	"title":  true,
-	"meta":   true,
+	"vml":      true,
+	"head":     true,
+	"body":     true,
+	"script":   true,
+	"style":    true,
+	"link":     true,
+	"title":    true,
+	"meta":     true,
+	"template": true,
 }
 
-// IsReservedEnvelopeTag reports whether tag is one of the 8 reserved lowercase VML envelope tags.
+// IsReservedEnvelopeTag reports whether tag is one of the 9 reserved lowercase VML envelope tags.
 func IsReservedEnvelopeTag(tag string) bool {
 	return reservedEnvelopeTags[strings.TrimSpace(tag)]
 }
@@ -494,6 +495,8 @@ func builtInElementDescriptors() []ElementDescriptor {
 	return []ElementDescriptor{
 		// Layout containers
 		{TagName: "VStack", ObservedAttributes: []string{"spacing", "gap", "alignment"}, DefaultARIARole: "group"},
+		{TagName: "LazyVStack", ObservedAttributes: []string{"spacing", "gap", "alignment"}, DefaultARIARole: "group"},
+		{TagName: "Group", ObservedAttributes: []string{"spacing", "gap", "alignment"}, DefaultARIARole: "group"},
 		{TagName: "Column", ObservedAttributes: []string{"spacing", "gap", "alignment"}, DefaultARIARole: "group"},
 		{TagName: "HStack", ObservedAttributes: []string{"spacing", "gap", "alignment", "split", "equal"}, DefaultARIARole: "group"},
 		{TagName: "Row", ObservedAttributes: []string{"spacing", "gap", "alignment", "header"}, DefaultARIARole: "row"},

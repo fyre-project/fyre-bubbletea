@@ -13,7 +13,9 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +23,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // ImageLoadedMsg is delivered via ImageCache.WaitImageLoadedCmd() / FetchAsyncCmd()
@@ -134,13 +136,110 @@ func (c *ImageCache) FetchAsyncCmd(rawURL string) tea.Cmd {
 	}
 }
 
-func defaultHTTPImageFetcher(ctx context.Context, rawURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+// Image security bounds (client-spec v1.2.0).
+const (
+	MaxImageDimension     = 4096
+	MaxImagePixels        = MaxImageDimension * MaxImageDimension
+	MaxImageDownloadBytes = 2 * 1024 * 1024
+	MaxDataURLBytes       = 4 * 1024 * 1024
+)
+
+func isBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// Block IPv4-mapped IPv6 variants explicitly.
+	if v4 := ip.To4(); v4 != nil {
+		// Carrier-grade NAT 100.64.0.0/10
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+		// Benchmark / documentation / broadcast ranges
+		if v4[0] == 0 || v4[0] >= 224 {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePublicHTTPImageURL(rawURL string) (*url.URL, error) {
+	clean, ok := SanitizeURL(rawURL, "", URLContextImage)
+	if !ok {
+		return nil, fmt.Errorf("image URL rejected by security policy")
+	}
+	u, err := url.Parse(clean)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Do(req)
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("image fetch requires http/https scheme, got %q", u.Scheme)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return nil, fmt.Errorf("image fetch blocked private/local host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedSSRFIP(ip) {
+		return nil, fmt.Errorf("image fetch blocked non-public IP %q", host)
+	}
+	return u, nil
+}
+
+var defaultImageHTTPClient = &http.Client{
+	Timeout: 4 * time.Second,
+	Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var allowedIP net.IP
+			for _, ipAddr := range ips {
+				if isBlockedSSRFIP(ipAddr.IP) {
+					return nil, fmt.Errorf("image fetch blocked SSRF target %s", ipAddr.IP.String())
+				}
+				if allowedIP == nil {
+					allowedIP = ipAddr.IP
+				}
+			}
+			if allowedIP == nil {
+				return nil, fmt.Errorf("image fetch resolved no public IP for %q", host)
+			}
+			dialer := &net.Dialer{Timeout: 3 * time.Second}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP.String(), port))
+		},
+		MaxIdleConns:        16,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 3 * time.Second,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("image fetch exceeded maximum redirects")
+		}
+		if _, err := validatePublicHTTPImageURL(req.URL.String()); err != nil {
+			return err
+		}
+		return nil
+	},
+}
+
+func defaultHTTPImageFetcher(ctx context.Context, rawURL string) ([]byte, error) {
+	u, err := validatePublicHTTPImageURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := defaultImageHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +248,42 @@ func defaultHTTPImageFetcher(ctx context.Context, rawURL string) ([]byte, error)
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	// Cap download to 2 MiB to prevent unbounded terminal memory growth.
-	return io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxImageDownloadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxImageDownloadBytes {
+		return nil, fmt.Errorf("image download exceeds %d byte limit", MaxImageDownloadBytes)
+	}
+	return data, nil
+}
+
+// decodeBoundedImage inspects image header dimensions via image.DecodeConfig
+// BEFORE decoding pixel data, preventing decompression/dimension bombs (>4096x4096).
+func decodeBoundedImage(data []byte) (image.Image, int, error) {
+	if len(data) == 0 {
+		return nil, 0, fmt.Errorf("empty image payload")
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, 0, fmt.Errorf("invalid image dimensions %dx%d", cfg.Width, cfg.Height)
+	}
+	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || int64(cfg.Width)*int64(cfg.Height) > MaxImagePixels {
+		return nil, 0, fmt.Errorf("image dimensions %dx%d exceed %dx%d safety cap", cfg.Width, cfg.Height, MaxImageDimension, MaxImageDimension)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, err
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || w > MaxImageDimension || h > MaxImageDimension || int64(w)*int64(h) > MaxImagePixels {
+		return nil, 0, fmt.Errorf("decoded image bounds %dx%d exceed %dx%d safety cap", w, h, MaxImageDimension, MaxImageDimension)
+	}
+	return img, w * h * 4, nil
 }
 
 // SetFetcher replaces the network fetcher used for HTTP/HTTPS `<AsyncImage>` loads.
@@ -217,8 +351,14 @@ func (c *ImageCache) FetchSync(ctx context.Context, rawURL string) (image.Image,
 		}
 		return img, nil
 	}
-	if strings.HasPrefix(strings.ToLower(rawURL), "data:") {
-		img, n, err := decodeDataURLImage(rawURL)
+	cleanURL, safe := SanitizeURL(rawURL, "", URLContextImage)
+	if !safe {
+		err := fmt.Errorf("image URL rejected by security policy")
+		c.Put(rawURL, nil, 0, err.Error())
+		return nil, err
+	}
+	if strings.HasPrefix(strings.ToLower(cleanURL), "data:") {
+		img, n, err := decodeDataURLImage(cleanURL)
 		if err != nil {
 			c.Put(rawURL, nil, 0, err.Error())
 			return nil, err
@@ -232,17 +372,17 @@ func (c *ImageCache) FetchSync(ctx context.Context, rawURL string) (image.Image,
 	if fetcher == nil {
 		return nil, fmt.Errorf("no image fetcher configured")
 	}
-	data, err := fetcher(ctx, rawURL)
+	data, err := fetcher(ctx, cleanURL)
 	if err != nil {
 		c.Put(rawURL, nil, 0, err.Error())
 		return nil, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, byteCost, err := decodeBoundedImage(data)
 	if err != nil {
 		c.Put(rawURL, nil, 0, err.Error())
 		return nil, err
 	}
-	c.Put(rawURL, img, len(data), "")
+	c.Put(rawURL, img, byteCost, "")
 	return img, nil
 }
 
@@ -345,24 +485,29 @@ func (c *ImageCache) evictLocked() {
 }
 
 func decodeDataURLImage(raw string) (image.Image, int, error) {
+	if len(raw) > MaxDataURLBytes {
+		return nil, 0, fmt.Errorf("data URL exceeds %d byte limit", MaxDataURLBytes)
+	}
+	if _, ok := SanitizeURL(raw, "", URLContextImage); !ok {
+		return nil, 0, fmt.Errorf("data URL rejected by image security policy")
+	}
 	comma := strings.IndexByte(raw, ',')
 	if comma < 0 {
 		return nil, 0, fmt.Errorf("malformed data URL")
 	}
 	meta := strings.ToLower(raw[:comma])
-	payload := raw[comma+1:]
+	payload := strings.TrimSpace(raw[comma+1:])
 	if !strings.Contains(meta, ";base64") {
 		return nil, 0, fmt.Errorf("only base64 data:image URLs are supported")
 	}
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload))
+	if len(payload) > MaxDataURLBytes {
+		return nil, 0, fmt.Errorf("base64 image payload exceeds %d byte limit", MaxDataURLBytes)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
 		return nil, 0, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(decoded))
-	if err != nil {
-		return nil, 0, err
-	}
-	return img, len(decoded), nil
+	return decodeBoundedImage(decoded)
 }
 
 // RenderImageToTerminal converts img into a cols x rows terminal visual using
@@ -371,6 +516,12 @@ func decodeDataURLImage(raw string) (image.Image, int, error) {
 func RenderImageToTerminal(img image.Image, cols, rows int, mono, unicode bool, mode string) string {
 	if img == nil || cols <= 0 || rows <= 0 {
 		return ""
+	}
+	if cols > 256 {
+		cols = 256
+	}
+	if rows > 128 {
+		rows = 128
 	}
 	b := img.Bounds()
 	srcW := b.Dx()
@@ -544,7 +695,7 @@ func renderImageBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 	}
 	pal := ctx.palette
 	sysName := attrOr(node, "systemName", attrOr(node, "name", ""))
-	alt := attrOr(node, "alt", attrOr(node, "label", ""))
+	alt := SanitizeTerminalText(attrOr(node, "alt", attrOr(node, "label", "")), true)
 	glyph := ResolveSystemIcon(sysName, pal.unicode)
 
 	base := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent)
@@ -570,8 +721,8 @@ func renderAsyncImageBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 		attrName = "url"
 	}
 	rawURL, safe := sa.URL(attrName, ctx.BaseURL, true)
-	alt := attrOr(node, "alt", "Image")
-	placeholder := attrOr(node, "placeholder", "Loading "+alt+"…")
+	alt := SanitizeTerminalText(attrOr(node, "alt", "Image"), true)
+	placeholder := SanitizeTerminalText(attrOr(node, "placeholder", "Loading "+alt+"…"), true)
 	mode := attrOr(node, "mode", "halfblock")
 
 	cols := sa.Int("width", minInt(maxWidth-4, 24), 4, maxInt(4, maxWidth-4))
@@ -620,7 +771,7 @@ func renderAsyncImageBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 		}
 	case loadErr != "":
 		icon := ResolveSystemIcon("photo", pal.unicode)
-		content = pal.applyFg(lipgloss.NewStyle().Faint(true).Width(innerW), pal.fgMuted).Render(fmt.Sprintf("%s %s (%s)", icon, alt, loadErr))
+		content = pal.applyFg(lipgloss.NewStyle().Faint(true).Width(innerW), pal.fgMuted).Render(fmt.Sprintf("%s %s (%s)", icon, alt, SanitizeTerminalText(loadErr, true)))
 	default:
 		icon := ResolveSystemIcon("photo", pal.unicode)
 		content = pal.applyFg(lipgloss.NewStyle().Faint(true).Width(innerW), pal.info).Render(fmt.Sprintf("%s %s", icon, placeholder))

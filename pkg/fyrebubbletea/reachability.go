@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // ReachabilityProbe probes current network connectivity (injectable for tests).

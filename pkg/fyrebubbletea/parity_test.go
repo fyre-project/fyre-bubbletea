@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"image/color"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,13 +16,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 func newParityEngine(t *testing.T) (*fyrebridge.LocalVMLMockHost, *Engine) {
@@ -109,12 +110,12 @@ func (echoCapability) Invoke(method, payloadJSON string) (string, error) {
 func TestBuiltInAndCustomCapabilitiesEndToEnd(t *testing.T) {
 	host, eng := newParityEngine(t)
 
-	// 2a. OSC52Clipboard
+	// 2a. OSC52Clipboard (`fyre.clipboard`)
 	var clipOut bytes.Buffer
 	eng.Clipboard().SetWriter(&clipOut)
-	res, err := host.InvokeCapability("clipboard", "write", `{"text":"fyre-clip"}`)
+	res, err := host.InvokeCapability(ClipboardCapabilityID, "write", `{"text":"fyre-clip"}`)
 	if err != nil || !strings.Contains(res, `"ok":true`) {
-		t.Fatalf("clipboard write failed: res=%q err=%v", res, err)
+		t.Fatalf("fyre.clipboard write failed: res=%q err=%v", res, err)
 	}
 	if eng.Clipboard().ReadText() != "fyre-clip" {
 		t.Fatalf("clipboard ReadText = %q, want fyre-clip", eng.Clipboard().ReadText())
@@ -122,29 +123,37 @@ func TestBuiltInAndCustomCapabilitiesEndToEnd(t *testing.T) {
 	if !strings.HasPrefix(clipOut.String(), "\x1b]52;c;") {
 		t.Fatalf("expected OSC-52 sequence written, got %q", clipOut.String())
 	}
-	readRes, err := eng.InvokeCapability("clipboard", "read", `{}`)
+	readRes, err := eng.InvokeCapability(ClipboardCapabilityID, "read", `{}`)
 	if err != nil || !strings.Contains(readRes, "fyre-clip") {
-		t.Fatalf("clipboard read = %q, err = %v", readRes, err)
+		t.Fatalf("fyre.clipboard read = %q, err = %v", readRes, err)
 	}
 
-	// 2b. BellHaptics
+	// 2b. BellHaptics (`fyre.haptics`)
 	var bellOut bytes.Buffer
 	eng.Haptics().SetWriter(&bellOut)
-	hapRes, err := host.InvokeCapability("haptics", "impact", `{"style":"heavy"}`)
-	if err != nil || !strings.Contains(hapRes, `"visualFlash":true`) {
-		t.Fatalf("haptics impact failed: res=%q err=%v", hapRes, err)
+	hapRes, err := host.InvokeCapability(HapticsCapabilityID, "trigger", `{"style":"heavy"}`)
+	if err != nil || !strings.Contains(hapRes, `"ok":true`) || !strings.Contains(hapRes, `"visualFlash":true`) {
+		t.Fatalf("fyre.haptics trigger failed: res=%q err=%v", hapRes, err)
 	}
 	if bellOut.String() != "\x07" || !eng.Haptics().ConsumeVisualFlash() || eng.Haptics().BellCount() != 1 {
 		t.Fatalf("expected BEL byte & visual flash flag, got out=%q count=%d", bellOut.String(), eng.Haptics().BellCount())
 	}
+	if _, err := eng.InvokeCapability(HapticsCapabilityID, "trigger", `{"style":"bogus"}`); err == nil {
+		t.Fatalf("expected invalid haptic style rejected")
+	}
 
-	// 2c. OSCNotifications (OSC-9, OSC-777, OSC-99)
+	// 2c. OSCNotifications (`fyre.notifications`: requestPermission + post across OSC-9/777/99)
+	permRes, err := eng.InvokeCapability(NotificationsCapabilityID, "requestPermission", `{}`)
+	if err != nil || !strings.Contains(permRes, `"status":"granted"`) {
+		t.Fatalf("fyre.notifications requestPermission = %q, err = %v", permRes, err)
+	}
 	var notifOut bytes.Buffer
 	eng.Notifications().SetWriter(&notifOut)
 	for _, proto := range []string{"osc9", "osc777", "osc99"} {
 		payload := fmt.Sprintf(`{"title":"Build","body":"Passed","protocol":%q}`, proto)
-		if _, err := host.InvokeCapability("notifications", "notify", payload); err != nil {
-			t.Fatalf("notifications (%s) failed: %v", proto, err)
+		postRes, err := host.InvokeCapability(NotificationsCapabilityID, "post", payload)
+		if err != nil || !strings.Contains(postRes, `"delivered":true`) {
+			t.Fatalf("fyre.notifications post (%s) = %q, err = %v", proto, postRes, err)
 		}
 	}
 	rawNotifs := notifOut.String()
@@ -152,29 +161,40 @@ func TestBuiltInAndCustomCapabilitiesEndToEnd(t *testing.T) {
 		t.Fatalf("expected OSC-9, OSC-777, and OSC-99 sequences, got %q", rawNotifs)
 	}
 
-	// 2d. TUIFilePicker (canonical `fyre.filePicker` AND legacy `"file-picker"` alias!)
+	// 2d. TUIFilePicker (`fyre.filePicker`): user-initiated pick ONLY; forbidden list/alias rejected!
 	tmpDir := t.TempDir()
 	sampleFile := filepath.Join(tmpDir, "demo.vml")
 	if err := os.WriteFile(sampleFile, []byte("<vml/>"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	listPayload, _ := json.Marshal(map[string]string{"dir": tmpDir})
-	canonRes, err := host.InvokeCapability(FilePickerCapabilityID, "list", string(listPayload))
-	if err != nil || !strings.Contains(canonRes, "demo.vml") {
-		t.Fatalf("fyre.filePicker list = %q, err = %v", canonRes, err)
+	for _, forbiddenMethod := range []string{"list", "listDirectory", "readdir", "scan", "navigate"} {
+		if _, err := eng.InvokeCapability(FilePickerCapabilityID, forbiddenMethod, `{}`); err == nil {
+			t.Fatalf("expected fyre.filePicker.%s to be rejected", forbiddenMethod)
+		}
 	}
-	listRes, err := host.InvokeCapability("file-picker", "list", string(listPayload))
-	if err != nil || !strings.Contains(listRes, "demo.vml") {
-		t.Fatalf("file-picker alias list = %q, err = %v", listRes, err)
+	for _, forbiddenAlias := range []string{"clipboard", "haptics", "notifications", "file-picker", "file_picker"} {
+		if _, ok := eng.Capability(forbiddenAlias); ok {
+			t.Fatalf("forbidden capability alias %q MUST NOT be registered", forbiddenAlias)
+		}
 	}
-	selPayload, _ := json.Marshal(map[string]string{"path": sampleFile})
-	selRes, err := host.InvokeCapability(FilePickerCapabilityID, "select", string(selPayload))
-	if err != nil || !strings.Contains(selRes, "demo.vml") || eng.FilePicker().SelectedPath() != sampleFile {
-		t.Fatalf("fyre.filePicker select = %q, selected = %q, err = %v", selRes, eng.FilePicker().SelectedPath(), err)
+	cancelRes, err := eng.InvokeCapability(FilePickerCapabilityID, "pick", `{}`)
+	if err != nil || !strings.Contains(cancelRes, `"cancelled":true`) {
+		t.Fatalf("fyre.filePicker pick without user gesture = %q, err = %v", cancelRes, err)
+	}
+	if err := eng.FilePicker().QueueUserSelection(sampleFile); err != nil {
+		t.Fatalf("QueueUserSelection: %v", err)
+	}
+	pickRes, err := eng.InvokeCapability(FilePickerCapabilityID, "pick", `{"accept":[".vml"],"multiple":false}`)
+	if err != nil || !strings.Contains(pickRes, `"cancelled":false`) || !strings.Contains(pickRes, "demo.vml") {
+		t.Fatalf("fyre.filePicker pick after user selection = %q, err = %v", pickRes, err)
+	}
+	if err := eng.FilePicker().Open(tmpDir); err != nil {
+		t.Fatalf("FilePicker.Open: %v", err)
 	}
 	if view := eng.FilePicker().View(); !strings.Contains(view, "demo.vml") {
 		t.Fatalf("file-picker View missing demo.vml:\n%s", view)
 	}
+	eng.FilePicker().Close()
 
 	// 2e. Custom Capability registration & unregistration
 	if err := eng.RegisterCapability(echoCapability{}); err != nil {
@@ -197,8 +217,8 @@ func TestBuiltInAndCustomCapabilitiesEndToEnd(t *testing.T) {
 func TestElementRegistryFaultBoundaryCasingSuggestionAndNativeFunctions(t *testing.T) {
 	host, eng := newParityEngine(t)
 
-	// Reserved lowercase envelope tags rejected with FYRE-TAG-003
-	for _, reserved := range []string{"vml", "head", "body", "script", "style", "link", "title", "meta"} {
+	// Reserved lowercase envelope tags (all 9) rejected with FYRE-TAG-004
+	for _, reserved := range []string{"vml", "head", "body", "script", "style", "link", "title", "meta", "template"} {
 		if err := eng.Elements.RegisterElement(reserved, ElementDescriptor{}, func(*fyrebridge.SubtreeNode, *RenderContext, int) string { return "" }); err == nil || !strings.Contains(err.Error(), fyrebridge.DiagTagReserved) {
 			t.Fatalf("expected %s error for reserved tag %q, got %v", fyrebridge.DiagTagReserved, reserved, err)
 		}
@@ -519,7 +539,7 @@ func TestEngineBridgeScrollBindingSeqGapDeepLinkSessionStateAndConsole(t *testin
 		for i := 6; i < 30; i++ {
 			fmt.Fprintf(&sb, `<Text id="row-%d">Row number %d</Text>`, i, i)
 		}
-		sb.WriteString(`<TextInput id="bound-in" bind:value="username" value="ada"/>`)
+		sb.WriteString(`<TextInput id="bound-in" value="ada"/>`)
 		sb.WriteString(`</VStack></body></vml>`)
 		return sb.String()
 	})
@@ -552,11 +572,12 @@ func TestEngineBridgeScrollBindingSeqGapDeepLinkSessionStateAndConsole(t *testin
 		t.Fatalf("ScrollIntoViewOp(row-25) failed: offset=%d content:\n%s", res2.ScrollOffset, ansi.Strip(res2.Content))
 	}
 
-	// $binding: optimistic local Store mutation + AttributeMutationEvent dispatched to host!
-	var attrMuts []fyrebridge.AttributeMutationEvent
+	// Strict unidirectional input flow: editing dispatches EditControlEvent with
+	// monotonic EditRevision and NEVER mutates the DOM attribute locally!
+	var editEvents []fyrebridge.EditControlEvent
 	unsubIn := host.OnInput(func(_ fyrebridge.TabID, ev fyrebridge.InputEvent) {
-		if m, ok := ev.(fyrebridge.AttributeMutationEvent); ok {
-			attrMuts = append(attrMuts, m)
+		if e, ok := ev.(fyrebridge.EditControlEvent); ok {
+			editEvents = append(editEvents, e)
 		}
 	})
 	defer unsubIn()
@@ -564,11 +585,11 @@ func TestEngineBridgeScrollBindingSeqGapDeepLinkSessionStateAndConsole(t *testin
 	boundIn := sess.Store.FindByAttrID("bound-in")
 	eng.SetFocus(sess.ID, boundIn.ID)
 	_, _ = eng.EditFocusedText(sess.ID, "insert", "!")
-	if len(attrMuts) == 0 || attrMuts[0].Name != "value" || attrMuts[0].Value == nil || *attrMuts[0].Value != "ada!" {
-		t.Fatalf("expected $binding AttributeMutationEvent value='ada!', got %+v", attrMuts)
+	if len(editEvents) == 0 || editEvents[0].State.Text != "ada!" || editEvents[0].EditRevision == 0 {
+		t.Fatalf("expected EditControlEvent text='ada!' with EditRevision > 0, got %+v", editEvents)
 	}
-	if updated := sess.Store.Node(boundIn.ID); updated == nil || updated.Attributes["value"] != "ada!" {
-		t.Fatalf("expected optimistic local Store mutation on $binding node")
+	if updated := sess.Store.Node(boundIn.ID); updated == nil || updated.Attributes["value"] != "ada" {
+		t.Fatalf("unidirectional violation: DOM value attribute mutated locally to %q", updated.Attributes["value"])
 	}
 
 	// CustomEvent JSON validation (FYRE-EVT-001)
@@ -591,7 +612,24 @@ func TestEngineBridgeScrollBindingSeqGapDeepLinkSessionStateAndConsole(t *testin
 		t.Fatalf("expected %s in Diagnostics sink, got %+v", fyrebridge.DiagConsole, eng.Diagnostics().Records())
 	}
 
-	// Commit sequence gap (FYRE-BRIDGE-001) -> triggers RequestResync automatically!
+	// Direct store sequence gap check: MUST reject WITHOUT mutating live store!
+	gapRes := sess.Store.ApplyCommit(fyrebridge.RenderCommit{
+		TabID:    sess.ID,
+		Revision: 9999,
+		Ops: []fyrebridge.RenderOp{
+			fyrebridge.SetAttributeOp{NodeID: boundIn.ID, Name: "data-seq-direct", Value: "corrupt"},
+		},
+	})
+	if gapRes.Status != CommitRejected || !gapRes.RequestResync {
+		t.Fatalf("expected direct sequence gap rejected with RequestResync, got %+v", gapRes)
+	}
+	if nAfterDirect := sess.Store.Node(boundIn.ID); nAfterDirect != nil {
+		if _, leaked := nAfterDirect.Attr("data-seq-direct"); leaked {
+			t.Fatalf("corrupt sequence-gap commit MUST NOT mutate live store")
+		}
+	}
+
+	// Host-level commit sequence gap (FYRE-BRIDGE-001) -> triggers RequestResync automatically!
 	sumBefore, _ := host.QuerySummary()
 	_, _ = host.EmitOpsWithSequence(sess.ID, []fyrebridge.RenderOp{
 		fyrebridge.SetAttributeOp{NodeID: boundIn.ID, Name: "data-seq", Value: "gap"},
@@ -774,7 +812,7 @@ func TestPresentationFrozenSnapshotsReachabilityMediaARIAGeometryAndDevTools(t *
 		t.Fatalf("expected ReducedMotion immediate snap to 100, got %g", snapped)
 	}
 
-	// 7e. WAI-ARIA + Live GeometrySnapshot sync + NodeHighlightOverlay
+	// 7e. WAI-ARIA + Live GeometrySnapshot sync
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 	host.RegisterRoute("/aria", func(_ fyrebridge.ClientProfile) string {
 		return fmt.Sprintf(`<!doctype bubbletea+vml><vml><body>
@@ -792,7 +830,6 @@ func TestPresentationFrozenSnapshotsReachabilityMediaARIAGeometryAndDevTools(t *
 	btnOK := sess.Store.FindByAttrID("btn-ok")
 	btnDis := sess.Store.FindByAttrID("btn-dis")
 	txtLive := sess.Store.FindByAttrID("txt-live")
-	sess.SetHighlightedNodeID(btnOK.ID)
 
 	ariaRes := RenderSession(eng, sess, 84, 28, 0)
 	ariaPlain := ansi.Strip(ariaRes.Content)
@@ -807,12 +844,8 @@ func TestPresentationFrozenSnapshotsReachabilityMediaARIAGeometryAndDevTools(t *
 	if len(ariaRes.LiveAnnouncements) != 1 || ariaRes.LiveAnnouncements[0].Text != "Deployment Succeeded" || ariaRes.LiveAnnouncements[0].Politeness != "assertive" {
 		t.Fatalf("unexpected LiveAnnouncements: %+v", ariaRes.LiveAnnouncements)
 	}
-	// Highlight overlay badge AND original highlighted widget content ("Confirm") MUST BOTH remain visible!
-	if !strings.Contains(ariaPlain, "<Button>#btn-ok") {
-		t.Fatalf("expected NodeHighlightOverlay badge <Button>#btn-ok:\n%s", ariaPlain)
-	}
 	if !strings.Contains(ariaPlain, "Confirm") {
-		t.Fatalf("NodeHighlightOverlay erased highlighted widget content ('Confirm' missing):\n%s", ariaPlain)
+		t.Fatalf("expected Confirm button in rendered output:\n%s", ariaPlain)
 	}
 	// GeometrySnapshot synced live!
 	if box, ok := sess.Geometry.LayoutBox(btnOK.ID); !ok || box.Width <= 0 || box.Height <= 0 {
@@ -841,68 +874,6 @@ func TestPresentationFrozenSnapshotsReachabilityMediaARIAGeometryAndDevTools(t *
 	if !changed || pKbd.KeyboardEnhancements != 7 {
 		t.Fatalf("expected KeyboardEnhancements=7, got %+v", pKbd)
 	}
-
-	// 7g. DevToolsServer real HTTP / JSON-RPC / MCP endpoints backed by crane-mock
-	dtInfo, err := eng.StartDevTools(fyrebridge.DevToolsOptions{
-		Enabled:   true,
-		Host:      "127.0.0.1",
-		Port:      0, // ephemeral port
-		EnableMCP: true,
-	})
-	if err != nil {
-		t.Fatalf("StartDevTools: %v", err)
-	}
-	defer eng.StopDevTools()
-	if !dtInfo.Active || dtInfo.Port == 0 {
-		t.Fatalf("unexpected DevToolsInfo: %+v", dtInfo)
-	}
-
-	client := &http.Client{Timeout: 3 * time.Second}
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", dtInfo.Port)
-
-	// GET /json
-	resp, err := client.Get(baseURL + "/json")
-	if err != nil {
-		t.Fatalf("GET /json: %v", err)
-	}
-	bodyBytes, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), "bubbletea") {
-		t.Fatalf("GET /json status=%d body=%s", resp.StatusCode, string(bodyBytes))
-	}
-
-	// POST /rpc fyre.getManifest & fyre.getGeometry
-	rpcReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"fyre.getGeometry","params":{"nodeId":%d}}`, btnOK.ID)
-	rpcResp, err := client.Post(baseURL+"/rpc", "application/json", strings.NewReader(rpcReq))
-	if err != nil {
-		t.Fatalf("POST /rpc: %v", err)
-	}
-	rpcBody, _ := io.ReadAll(rpcResp.Body)
-	rpcResp.Body.Close()
-	if rpcResp.StatusCode != http.StatusOK || !strings.Contains(string(rpcBody), `"isRendered":true`) {
-		t.Fatalf("POST /rpc fyre.getGeometry status=%d body=%s", rpcResp.StatusCode, string(rpcBody))
-	}
-
-	// POST /mcp tools/list & tools/call
-	mcpResp, err := client.Post(baseURL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
-	if err != nil {
-		t.Fatalf("POST /mcp: %v", err)
-	}
-	mcpBody, _ := io.ReadAll(mcpResp.Body)
-	mcpResp.Body.Close()
-	if mcpResp.StatusCode != http.StatusOK || !strings.Contains(string(mcpBody), "fyre.getTree") {
-		t.Fatalf("POST /mcp tools/list status=%d body=%s", mcpResp.StatusCode, string(mcpBody))
-	}
-
-	mcpCallResp, err := client.Post(baseURL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fyre.getManifest","arguments":{}}}`))
-	if err != nil {
-		t.Fatalf("POST /mcp tools/call: %v", err)
-	}
-	mcpCallBody, _ := io.ReadAll(mcpCallResp.Body)
-	mcpCallResp.Body.Close()
-	if mcpCallResp.StatusCode != http.StatusOK || !strings.Contains(string(mcpCallBody), "bubbletea") {
-		t.Fatalf("POST /mcp tools/call status=%d body=%s", mcpCallResp.StatusCode, string(mcpCallBody))
-	}
 }
 
 // 8. Regression tests for P0-2 (Engine.Close clears cgo hooks & breaks GC root cycle),
@@ -923,7 +894,7 @@ func TestEngineCloseReleasesCgoHooksAndAllowsGC(t *testing.T) {
 			t.Fatalf("expected Engine to register cgo hook handles (hostOnly=%d active=%d)", hostOnlyHandles, got)
 		}
 		// While engine is open, capability hook routes through Engine cleanly.
-		res, err := host.InvokeCapability("clipboard", "read", `{}`)
+		res, err := host.InvokeCapability(ClipboardCapabilityID, "read", `{}`)
 		if err != nil || !strings.Contains(res, `"text"`) {
 			t.Fatalf("expected capability hook active before Close, got res=%q err=%v", res, err)
 		}
@@ -934,7 +905,7 @@ func TestEngineCloseReleasesCgoHooksAndAllowsGC(t *testing.T) {
 			t.Fatalf("Engine.Close() leaked cgo handles: got %d, want %d", got, hostOnlyHandles)
 		}
 		// Capability hook must be detached from Host!
-		resAfter, _ := host.InvokeCapability("clipboard", "read", `{}`)
+		resAfter, _ := host.InvokeCapability(ClipboardCapabilityID, "read", `{}`)
 		if strings.Contains(resAfter, `"text"`) {
 			t.Fatalf("expected Engine.Close() to clear capability hook on Host, still got %q", resAfter)
 		}
@@ -958,39 +929,6 @@ func TestEngineCloseReleasesCgoHooksAndAllowsGC(t *testing.T) {
 	runtime.KeepAlive(host)
 	host.Close()
 	t.Fatalf("Engine was not garbage-collected after Close() — cgo.Handle GC root cycle still alive!")
-}
-
-func TestNodeHighlightOverlayPreservesNestedWidgetContent(t *testing.T) {
-	host, eng := newParityEngine(t)
-	host.RegisterStaticRoute("/nested", `<!doctype bubbletea+vml><vml><body>
-		<Card title="Action Panel">
-			<VStack spacing="1">
-				<Text>Review details before continuing.</Text>
-				<Button id="nested-confirm" variant="primary">Confirm</Button>
-			</VStack>
-		</Card>
-	</body></vml>`)
-	sess, err := eng.CreateTab("/nested")
-	if err != nil {
-		t.Fatalf("CreateTab: %v", err)
-	}
-	btn := sess.Store.FindByAttrID("nested-confirm")
-	if btn == nil {
-		t.Fatalf("nested-confirm not found")
-	}
-	sess.SetHighlightedNodeID(btn.ID)
-	res := RenderSession(eng, sess, 80, 20, 0)
-	plain := ansi.Strip(res.Content)
-
-	if !strings.Contains(plain, "<Button>#nested-confirm") {
-		t.Fatalf("expected highlight badge <Button>#nested-confirm:\n%s", plain)
-	}
-	if !strings.Contains(plain, "Confirm") {
-		t.Fatalf("NodeHighlightOverlay erased nested button label 'Confirm':\n%s", plain)
-	}
-	if !strings.Contains(plain, "└") || !strings.Contains(plain, "┘") {
-		t.Fatalf("expected perimeter border around highlighted nested button:\n%s", plain)
-	}
 }
 
 func TestTextFieldCursorEditingAndAsyncImageWakeupAndFilePickerModal(t *testing.T) {
@@ -1070,15 +1008,14 @@ func TestTextFieldCursorEditingAndAsyncImageWakeupAndFilePickerModal(t *testing.
 		t.Fatalf("expected decoded halfblock image after ImageLoadedMsg repaint")
 	}
 
-	// 3. TUIFilePicker modal rendering & ClickHit selection!
+	// 3. User-initiated TUIFilePicker modal rendering, ClickHit selection, and canonical pick!
 	tmpDir := t.TempDir()
 	targetPath := filepath.Join(tmpDir, "notes.vml")
 	if err := os.WriteFile(targetPath, []byte("<vml/>"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	openPayload, _ := json.Marshal(map[string]any{"dir": tmpDir, "title": "Pick VML"})
-	if _, err := eng.InvokeCapability(FilePickerCapabilityID, "open", string(openPayload)); err != nil {
-		t.Fatalf("InvokeCapability(fyre.filePicker, open): %v", err)
+	if err := eng.FilePicker().Open(tmpDir); err != nil {
+		t.Fatalf("FilePicker.Open: %v", err)
 	}
 	fpRes := RenderSession(eng, sess, 70, 18, 0)
 	if !fpRes.HasFilePicker {
@@ -1104,6 +1041,226 @@ func TestTextFieldCursorEditingAndAsyncImageWakeupAndFilePickerModal(t *testing.
 	if eng.FilePicker().IsOpen() || eng.FilePicker().SelectedPath() != targetPath {
 		t.Fatalf("expected modal closed & selected=%q, got open=%v selected=%q",
 			targetPath, eng.FilePicker().IsOpen(), eng.FilePicker().SelectedPath())
+	}
+	pickRes, err := eng.InvokeCapability(FilePickerCapabilityID, "pick", `{}`)
+	if err != nil || !strings.Contains(pickRes, `"cancelled":false`) || !strings.Contains(pickRes, "notes.vml") {
+		t.Fatalf("fyre.filePicker pick after user ClickHit = %q, err = %v", pickRes, err)
+	}
+}
+
+// makeMinimalPNGHeader creates a valid PNG IHDR chunk with arbitrary width/height
+// without allocating a giant pixel buffer, for testing DecodeConfig dimension bomb defenses.
+func makeMinimalPNGHeader(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 6 // RGBA
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ihdr)))
+	buf.Write(lenBuf[:])
+	buf.WriteString("IHDR")
+	buf.Write(ihdr)
+	crc := crc32.ChecksumIEEE(append([]byte("IHDR"), ihdr...))
+	binary.BigEndian.PutUint32(lenBuf[:], crc)
+	buf.Write(lenBuf[:])
+	return buf.Bytes()
+}
+
+func TestSecurityOOMCPUHangUTF8EscapeAndFontFaceDefenses(t *testing.T) {
+	host, eng := newParityEngine(t)
+
+	// 1. Spacer OOM & Canvas CPU hang defenses
+	host.RegisterStaticRoute("/dos", `<!doctype bubbletea+vml><vml><body>
+		<VStack spacing="999999999">
+			<Spacer size="1000000000"/>
+			<Canvas width="99999" height="99999">
+				<CanvasRect x="-1000000" y="-1000000" width="1000000000" height="1000000000" fill="true"/>
+				<CanvasCircle cx="50" cy="50" r="1000000000" fill="true"/>
+				<CanvasLine x1="-1000000" y1="-1000000" x2="1000000" y2="1000000"/>
+			</Canvas>
+			<Link id="evil-link" href="javascript:alert(1)">Click Me</Link>
+		</VStack>
+	</body></vml>`)
+	sess, err := eng.CreateTab("/dos")
+	if err != nil {
+		t.Fatalf("CreateTab(/dos): %v", err)
+	}
+	t0 := time.Now()
+	res := RenderSession(eng, sess, 80, 24, 0)
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("DoS fixture render took %v (expected < 500ms)", elapsed)
+	}
+	if res.TotalLines > 200 {
+		t.Fatalf("Spacer/VStack clamping failed: TotalLines=%d", res.TotalLines)
+	}
+	// Evil link must be rejected on ActivateNode too!
+	evilLink := sess.Store.FindByAttrID("evil-link")
+	if err := eng.ActivateNode(sess.ID, evilLink.ID); err == nil {
+		t.Fatalf("expected ActivateNode on javascript: Link to be rejected")
+	}
+	// Direct Engine.Navigate to dangerous URLs must be rejected!
+	for _, bad := range []string{"javascript:alert(1)", "file:///etc/passwd", "//evil.example/phish", "https://example.com/\r\nX: 1"} {
+		if err := eng.Navigate(sess.ID, bad); err == nil {
+			t.Fatalf("expected Engine.Navigate(%q) rejected", bad)
+		}
+	}
+
+	// 2. PNG dimension bomb (>4096x4096) rejected by DecodeConfig BEFORE pixel allocation!
+	bombPNG := makeMinimalPNGHeader(10000, 10000)
+	if _, _, err := decodeBoundedImage(bombPNG); err == nil || !strings.Contains(err.Error(), "safety cap") {
+		t.Fatalf("expected 10000x10000 PNG bomb rejected, got %v", err)
+	}
+	// SSRF image fetch URLs blocked by defaultHTTPImageFetcher!
+	for _, ssrf := range []string{
+		"http://127.0.0.1/secret.png",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/internal.png",
+		"file:///etc/passwd",
+		"data:image/svg+xml,<svg onload=alert(1)>",
+	} {
+		if _, err := defaultHTTPImageFetcher(context.Background(), ssrf); err == nil {
+			t.Fatalf("expected SSRF/unsafe image URL %q blocked", ssrf)
+		}
+	}
+
+	// 3. Mid-rune UTF-8 slicing safety (style cap, clampRenderedText, OSC52Clipboard)
+	emojiStyle := strings.Repeat("🚀", 9000) // > 32 KiB, 4 bytes per rune
+	_, hints := ApplyModifiersWithOptions(lipgloss.NewStyle(), []string{emojiStyle}, DefaultStyleApplyOptions())
+	if len(hints.Diagnostics) == 0 {
+		t.Fatalf("expected diagnostic on oversized emoji style")
+	}
+	clamped := clampRenderedText(strings.Repeat("界", 100)) // 300 bytes
+	if !utf8.ValidString(clamped) || len(clamped) > 256 {
+		t.Fatalf("clampRenderedText produced invalid UTF-8 or exceeded 256 bytes: len=%d valid=%v", len(clamped), utf8.ValidString(clamped))
+	}
+	clip := NewOSC52Clipboard(nil)
+	clip.maxBytes = 10
+	_, _ = clip.WriteText("🚀🔥🎉✨")
+	if !utf8.ValidString(clip.ReadText()) || len(clip.ReadText()) > 10 {
+		t.Fatalf("OSC52Clipboard mid-rune truncation corrupted UTF-8: %q", clip.ReadText())
+	}
+	if s := truncatePlain("hello", -3); s != "" {
+		t.Fatalf("truncatePlain(-3) = %q, want empty string", s)
+	}
+
+	// 4. ANSI/OSC/C0/C1 escape injection (both raw 8-bit and UTF-8 C1) stripped from untrusted terminal text & notifications!
+	injected := "Safe\x1b]52;c;ZXZpbA==\x07\x1b[31mText\x9b2J\x9d0;pwn\x9c\u009b31m\u009d0;u8\u009cEnd"
+	cleaned := SanitizeTerminalText(injected, true)
+	if cleaned != "SafeTextEnd" {
+		t.Fatalf("SanitizeTerminalText = %q, want %q", cleaned, "SafeTextEnd")
+	}
+	notifSeq := FormatOSCNotification("Hi\x1b]52;c;bad\x07;X", "Body\x9d0;pwn\x9c", "osc777")
+	if strings.Contains(notifSeq, "bad") || strings.Contains(notifSeq, "pwn") || strings.Contains(notifSeq, "\x9d") {
+		t.Fatalf("FormatOSCNotification leaked escape payload: %q", notifSeq)
+	}
+
+	// 5. CRANE_EVENT_FONT_FACE -> dispatches "load" on valid font, "error" on invalid font!
+	var fontEvents []fyrebridge.CustomEvent
+	unsubFont := host.OnInput(func(_ fyrebridge.TabID, ev fyrebridge.InputEvent) {
+		if ce, ok := ev.(fyrebridge.CustomEvent); ok && (ce.Name == "load" || ce.Name == "error") {
+			fontEvents = append(fontEvents, ce)
+		}
+	})
+	defer unsubFont()
+
+	goodURL := "https://cdn.fyre.dev/fonts/inter.woff2"
+	host.EmitFontFace(fyrebridge.FontFacePayload{
+		NodeID:    77,
+		Family:    "Inter",
+		Weight:    600,
+		Style:     fyrebridge.FontStyleNormal,
+		Display:   fyrebridge.FontDisplaySwap,
+		SrcURL:    &goodURL,
+		FontBytes: []byte{0x00, 0x01, 0x00, 0x00, 0xff, 0xfe, 0x80},
+	})
+	badURL := "https://cdn.fyre.dev/fonts/evil.exe"
+	host.EmitFontFace(fyrebridge.FontFacePayload{
+		NodeID: 78,
+		Family: "BadFont",
+		Weight: 400,
+		SrcURL: &badURL,
+	})
+	if len(fontEvents) != 2 || fontEvents[0].NodeID != 77 || fontEvents[0].Name != "load" || fontEvents[1].NodeID != 78 || fontEvents[1].Name != "error" {
+		t.Fatalf("unexpected font CustomEvents: %+v", fontEvents)
+	}
+}
+
+func TestVirtualizedLargeListLazyVStackAndTablePerf(t *testing.T) {
+	const totalRows = 10_000
+	makeItems := func(tag string) *fyrebridge.SubtreeNode {
+		children := make([]*fyrebridge.SubtreeNode, totalRows)
+		for i := 0; i < totalRows; i++ {
+			if tag == "List" {
+				children[i] = &fyrebridge.SubtreeNode{
+					ID:         fyrebridge.NodeID(100 + i),
+					Kind:       fyrebridge.NodeKindElement,
+					Tag:        "ListItem",
+					Attributes: map[string]string{"value": fmt.Sprintf("item-%d", i)},
+					Children: []*fyrebridge.SubtreeNode{
+						{ID: fyrebridge.NodeID(20000 + i), Kind: fyrebridge.NodeKindText, Text: fmt.Sprintf("Row %d", i)},
+					},
+				}
+			} else if tag == "LazyVStack" {
+				children[i] = &fyrebridge.SubtreeNode{
+					ID:   fyrebridge.NodeID(100 + i),
+					Kind: fyrebridge.NodeKindElement,
+					Tag:  "Text",
+					Children: []*fyrebridge.SubtreeNode{
+						{ID: fyrebridge.NodeID(20000 + i), Kind: fyrebridge.NodeKindText, Text: fmt.Sprintf("Lazy %d", i)},
+					},
+				}
+			} else {
+				children[i] = &fyrebridge.SubtreeNode{
+					ID:   fyrebridge.NodeID(100 + i),
+					Kind: fyrebridge.NodeKindElement,
+					Tag:  "Row",
+					Children: []*fyrebridge.SubtreeNode{
+						{
+							ID:   fyrebridge.NodeID(20000 + i),
+							Kind: fyrebridge.NodeKindElement,
+							Tag:  "Cell",
+							Children: []*fyrebridge.SubtreeNode{
+								{ID: fyrebridge.NodeID(40000 + i), Kind: fyrebridge.NodeKindText, Text: fmt.Sprintf("Cell %d", i)},
+							},
+						},
+					},
+				}
+			}
+		}
+		attrs := map[string]string{}
+		if tag == "Table" {
+			attrs["headers"] = "Name"
+		}
+		return &fyrebridge.SubtreeNode{
+			ID:         1,
+			Kind:       fyrebridge.NodeKindElement,
+			Tag:        tag,
+			Attributes: attrs,
+			Children:   children,
+		}
+	}
+
+	for _, tag := range []string{"List", "LazyVStack", "Table"} {
+		root := makeItems(tag)
+		ctx := NewRenderContext(80, 24, fyrebridge.DefaultClientProfile(), 0, 0)
+		ctx.SelectedRows[1] = 5000
+
+		t0 := time.Now()
+		blk := renderNodeBlock(root, ctx, 80)
+		elapsed := time.Since(t0)
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("10,000-row <%s> render took %v (expected < 100ms)", tag, elapsed)
+		}
+		plain := ansi.Strip(blk.text)
+		if !strings.Contains(plain, "5000") {
+			t.Fatalf("10,000-row <%s> missing anchored row 5000:\n%s", tag, plain)
+		}
+		if lines := strings.Count(plain, "\n") + 1; lines > 100 {
+			t.Fatalf("10,000-row <%s> was not windowed: rendered %d lines", tag, lines)
+		}
 	}
 }
 

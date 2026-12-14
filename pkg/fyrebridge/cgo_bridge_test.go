@@ -117,3 +117,39 @@ func TestCgoExportCallbacksRecoverPanicsSafely(t *testing.T) {
 	host.SetCapabilityHook(nil)
 	host.SetNativeFunctionHook(nil)
 }
+
+func TestCgoConcurrentCloseAndCallbackNoDeadlock(t *testing.T) {
+	if ver := CraneMockVersion(); ver != "0.3.0" {
+		t.Fatalf("expected crane-mock version 0.3.0, got %q", ver)
+	}
+
+	for iter := 0; iter < 15; iter++ {
+		host := NewLocalVMLMockHost()
+		host.RegisterRoute("/dyn", func(_ ClientProfile) string {
+			return `<!doctype bubbletea+vml><vml><body><Text id="t">ok</Text></body></vml>`
+		})
+		tabID, err := host.CreateTab("/dyn")
+		if err != nil {
+			t.Fatalf("iter %d CreateTab: %v", iter, err)
+		}
+		_ = host.RegisterCapabilityID("fyre.clipboard")
+		host.SetCapabilityHook(func(capID, method, payloadJSON string) string {
+			// Re-entrant call into host while inside a Zig capability callback MUST NOT deadlock!
+			_ = host.NodeSnapshot(tabID)
+			return `{"text":"ok"}`
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := 0; i < 10; i++ {
+				_, _ = host.InvokeCapability("fyre.clipboard", "read", `{}`)
+				_ = host.Navigate(tabID, "/dyn")
+			}
+		}()
+
+		// Concurrently close while callbacks and navigations are active.
+		host.Close()
+		<-done
+	}
+}

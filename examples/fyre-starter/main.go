@@ -10,8 +10,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
-	"dev.fyre.bubbletea/pkg/fyrebubbletea"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebubbletea"
 )
 
 type starterModel struct {

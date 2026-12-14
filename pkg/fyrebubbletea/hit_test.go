@@ -6,7 +6,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // slicePlainRect extracts the exact display-cell substring covered by rect from

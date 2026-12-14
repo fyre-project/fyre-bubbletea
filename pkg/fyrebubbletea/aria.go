@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // ARIAInfo captures parsed WAI-ARIA accessibility metadata for a VML node.

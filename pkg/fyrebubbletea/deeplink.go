@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sync"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // DeepLinkMatch holds matched route parameters and query values for a deep link.
@@ -76,32 +76,33 @@ func (r *DeepLinkRouter) SetFallback(handler DeepLinkHandler) {
 	r.mu.Unlock()
 }
 
-// Resolve validates rawURL against allowedSchemes and resolves it via registered
+// Resolve validates rawURL against allowedSchemes and client-spec v1.2.0 deep-link
+// security rules (no control chars, no percent-encoded CRLF/NUL, no path traversal,
+// no userinfo, no relative paths, no dangerous schemes) and resolves it via registered
 // patterns into a target route path. Unsafe or disallowed URLs return an error
 // tagged with `FYRE-NAV-003`.
 func (r *DeepLinkRouter) Resolve(rawURL string) (DeepLinkMatch, string, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return DeepLinkMatch{}, "", fmt.Errorf("%s: empty deep-link URL", fyrebridge.DiagNavInvalid)
+	sanitized, ok := SanitizeURL(rawURL, "", URLContextDeepLink)
+	if !ok {
+		return DeepLinkMatch{}, "", fmt.Errorf("%s: disallowed or malformed deep-link URL %q", fyrebridge.DiagNavInvalid, rawURL)
 	}
-	u, err := url.Parse(trimmed)
+	u, err := url.Parse(sanitized)
 	if err != nil {
-		return DeepLinkMatch{}, "", fmt.Errorf("%s: malformed deep-link URL %q: %w", fyrebridge.DiagNavInvalid, trimmed, err)
+		return DeepLinkMatch{}, "", fmt.Errorf("%s: malformed deep-link URL %q: %w", fyrebridge.DiagNavInvalid, sanitized, err)
 	}
 
 	scheme := strings.ToLower(u.Scheme)
 	r.mu.RLock()
-	allowed := scheme == "" && strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//")
-	if !allowed && scheme != "" {
-		allowed = r.allowedSchemes[scheme]
-	}
+	allowed := scheme != "" && r.allowedSchemes[scheme]
 	routes := append([]deepLinkRoute(nil), r.routes...)
 	fallback := r.fallback
 	r.mu.RUnlock()
 
 	if !allowed {
-		return DeepLinkMatch{}, "", fmt.Errorf("%s: disallowed deep-link scheme %q in %q", fyrebridge.DiagNavInvalid, scheme, trimmed)
+		return DeepLinkMatch{}, "", fmt.Errorf("%s: disallowed deep-link scheme %q in %q", fyrebridge.DiagNavInvalid, scheme, sanitized)
 	}
+
+	trimmed := sanitized
 
 	path := u.Path
 	// For custom schemes like `fyre://navigation/detail/1`, treat host as first path segment.

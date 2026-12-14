@@ -74,6 +74,7 @@ type Host interface {
 	SetPreferences(prefs UserPreferences) error
 	SetNetworkReachability(state ReachabilityState) error
 	SetViewport(tabID TabID, metrics ViewportMetrics) error
+	SetCSSEnv(tabID TabID, env CSSEnv) error
 	SetVisibility(tabID TabID, visible bool) error
 	NotifyMemoryPressure(level MemoryPressureLevel) error
 	FlushStorage() error
@@ -95,6 +96,7 @@ type Host interface {
 	OnInput(fn func(TabID, InputEvent)) (unsubscribe func())
 	OnDialogResponse(fn func(DialogResponse)) (unsubscribe func())
 	OnConsole(fn func(ConsoleEvent)) (unsubscribe func())
+	OnFontFace(fn func(FontFacePayload)) (unsubscribe func())
 }
 
 // Compile-time interface verification.
@@ -133,6 +135,7 @@ const (
 	queuedEventInput
 	queuedEventDialogResponse
 	queuedEventConsole
+	queuedEventFontFace
 )
 
 type queuedHostEvent struct {
@@ -146,6 +149,7 @@ type queuedHostEvent struct {
 	dialogResp DialogResponse
 	consoleEv  ConsoleEvent
 	hasConsole bool
+	fontFace   FontFacePayload
 	diag       Diagnostic
 	hasDiag    bool
 }
@@ -154,7 +158,9 @@ type queuedHostEvent struct {
 // Splitting it from LocalVMLMockHost prevents cgo.Handle closures from pinning the
 // outer wrapper so runtime.SetFinalizer can release native resources automatically.
 type mockHostCore struct {
-	hostMu    sync.RWMutex
+	hostMu    sync.Mutex
+	closed    bool
+	inFlight  sync.WaitGroup
 	zigCallMu sync.Mutex
 
 	cHost       craneHostPtr
@@ -182,6 +188,7 @@ type mockHostCore struct {
 	dialogResponses     map[uint64]DialogResponse
 	pendingEvents       []queuedHostEvent
 	lastDynamicRoute    string
+	lastDynamicKeys     []string
 	hasLastDynamicVML   bool
 
 	commitListeners    []listenerEntry[func(RenderCommit)]
@@ -191,6 +198,7 @@ type mockHostCore struct {
 	inputListeners     []listenerEntry[func(TabID, InputEvent)]
 	dialogResListeners []listenerEntry[func(DialogResponse)]
 	consoleListeners   []listenerEntry[func(ConsoleEvent)]
+	fontFaceListeners  []listenerEntry[func(FontFacePayload)]
 }
 
 // LocalVMLMockHost is a thread-safe VML 2.0 + VSS 1.0 Core host backed by the
@@ -237,7 +245,8 @@ func NewLocalVMLMockHost() *LocalVMLMockHost {
 }
 
 // Close shuts down and releases the underlying Zig `crane-mock` host and all
-// registered cgo callback handles. Close is safe to call multiple times.
+// registered cgo callback handles. Close is safe to call multiple times and
+// never holds hostMu across Zig Shutdown/Destroy calls.
 func (h *LocalVMLMockHost) Close() {
 	if h == nil || h.core == nil {
 		return
@@ -245,16 +254,28 @@ func (h *LocalVMLMockHost) Close() {
 	runtime.SetFinalizer(h, nil)
 	h.core.closeOnce.Do(func() {
 		h.core.hostMu.Lock()
+		h.core.closed = true
 		ch, evHandle := h.core.cHost, h.core.eventHandle
 		h.core.cHost, h.core.eventHandle = nil, 0
+		h.core.hostMu.Unlock()
+
+		// Drain any in-flight cgo calls without holding hostMu so callbacks can
+		// never deadlock against Close().
+		h.core.inFlight.Wait()
+
 		if ch != nil {
+			craneHostClearDelegate(ch)
+			craneHostSetInputHook(ch, nil)
+			craneHostSetDialogHook(ch, nil)
+			craneHostSetCapabilityHook(ch, nil)
+			craneHostSetNativeFunctionHook(ch, nil)
+			craneHostSetDialectCapabilities(ch, wireDialectCapabilities{Dialect: Dialect}, nil)
 			craneHostShutdown(ch)
 			craneHostDestroy(ch)
 		}
 		if evHandle != 0 {
 			deleteTrackedHandle(evHandle)
 		}
-		h.core.hostMu.Unlock()
 	})
 }
 
@@ -304,15 +325,11 @@ func (h *LocalVMLMockHost) RegisterRoute(path string, handler func(ClientProfile
 			for _, k := range keys {
 				core.pwaCachedRoutes[k] = vml
 			}
+			core.lastDynamicKeys = keys
+		} else {
+			core.lastDynamicKeys = nil
 		}
-		ch := core.cHost
 		core.mu.Unlock()
-
-		if !offline && ch != nil {
-			for _, k := range keys {
-				craneHostRegisterRoute(ch, k, vml, true)
-			}
-		}
 		return vml
 	}
 
@@ -413,10 +430,9 @@ func (h *LocalVMLMockHost) SetSimulatedOffline(offline bool) {
 // IsSimulatedOffline reports whether the host is currently simulating offline mode.
 func (h *LocalVMLMockHost) IsSimulatedOffline() bool {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	defer h.core.hostMu.RUnlock()
-	if h.core.cHost != nil {
-		return craneHostIsSimulatedOffline(h.core.cHost)
+	if ch, release := h.core.acquireHost(); ch != nil {
+		defer release()
+		return craneHostIsSimulatedOffline(ch)
 	}
 	h.core.mu.RLock()
 	defer h.core.mu.RUnlock()
@@ -679,11 +695,17 @@ func (h *LocalVMLMockHost) GoForward(tabID TabID) error {
 	return h.traverseHistory(tabID, 1)
 }
 
-// GoHistory traverses tabID's history stack by an arbitrary signed delta.
+// GoHistory traverses tabID's history stack by an arbitrary signed delta
+// (clamped to [-1024, +1024] per client-spec v1.2.0).
 func (h *LocalVMLMockHost) GoHistory(tabID TabID, delta int) error {
 	defer runtime.KeepAlive(h)
 	if delta == 0 {
 		return h.Reload(tabID)
+	}
+	if delta > 1024 {
+		delta = 1024
+	} else if delta < -1024 {
+		delta = -1024
 	}
 	return h.traverseHistory(tabID, int64(delta))
 }
@@ -853,10 +875,10 @@ func (h *LocalVMLMockHost) emitOpsInternal(tabID TabID, ops []RenderOp, hasSeq b
 
 		var shadowTree *SubtreeNode
 		if hasDetached || opsNeedTreeSnapshot(ops) {
-			shadowTree = core.queryTabTreeLocked(tabID)
+			shadowTree = core.queryTabTreeLocked(ch, tabID)
 		}
 		var wireOps []wireRenderOp
-		wireOps, passthroughOps = core.translateGoOpsToWireLocked(tabID, tab, shadowTree, ops)
+		wireOps, passthroughOps = core.translateGoOpsToWireLocked(ch, tabID, tab, shadowTree, ops)
 		if len(wireOps) == 0 {
 			pureDetached = true
 			return
@@ -876,6 +898,26 @@ func (h *LocalVMLMockHost) emitOpsInternal(tabID TabID, ops []RenderOp, hasSeq b
 	}
 
 	merged, hasMerged := mergeCommitEvents(tabID, events)
+	emittedCommit := false
+	var pendingDiags []Diagnostic
+	for _, ev := range events {
+		switch ev.kind {
+		case queuedEventConsole:
+			if ev.hasDiag {
+				pendingDiags = append(pendingDiags, ev.diag)
+			}
+		case queuedEventCommit:
+			c := ev.commit
+			if len(pendingDiags) > 0 {
+				c.Diagnostics = append(c.Diagnostics, pendingDiags...)
+				pendingDiags = nil
+			}
+			emittedCommit = true
+			core.emitCommit(c)
+		case queuedEventFontFace:
+			core.emitFontFace(ev.fontFace)
+		}
+	}
 	if !hasMerged && len(outWire) > 0 {
 		if wc, decErr := newWireDecoder(outWire).readRenderCommit(); decErr == nil {
 			merged, hasMerged = renderCommitFromWire(wc), true
@@ -884,7 +926,9 @@ func (h *LocalVMLMockHost) emitOpsInternal(tabID TabID, ops []RenderOp, hasSeq b
 	if !hasMerged {
 		merged = RenderCommit{TabID: tabID}
 	}
-	core.emitCommit(merged)
+	if !emittedCommit {
+		core.emitCommit(merged)
+	}
 	return merged, nil
 }
 
@@ -930,8 +974,13 @@ func (h *LocalVMLMockHost) DispatchInput(tabID TabID, event InputEvent) error {
 		return ErrTabNotFound
 	}
 
-	if merged, hasCommit := mergeCommitEvents(tabID, events); hasCommit {
-		core.emitCommit(merged)
+	for _, ev := range events {
+		switch ev.kind {
+		case queuedEventCommit:
+			core.emitCommit(ev.commit)
+		case queuedEventFontFace:
+			core.emitFontFace(ev.fontFace)
+		}
 	}
 	dispatched := false
 	for _, ev := range events {
@@ -1100,14 +1149,12 @@ func (h *LocalVMLMockHost) RegisterDialectManifest(manifest DialectManifest) err
 	if strings.TrimSpace(manifest.VSSMediaType) == "" {
 		manifest.VSSMediaType = VSSMediaType
 	}
-	var st int
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ErrHostShutdown
 	}
-	st = int(craneHostRegisterDialectManifest(h.core.cHost, manifest))
-	h.core.hostMu.RUnlock()
+	st := int(craneHostRegisterDialectManifest(ch, manifest))
+	release()
 	if st != 0 {
 		return fmt.Errorf("%w: crane_mock_host_register_dialect_manifest status=%d", ErrInvalidArgument, st)
 	}
@@ -1118,13 +1165,12 @@ func (h *LocalVMLMockHost) RegisterDialectManifest(manifest DialectManifest) err
 // via `CRANE_QUERY_DIALECT_MANIFEST` (14).
 func (h *LocalVMLMockHost) QueryDialectManifest() (DialectManifest, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return DialectManifest{}, ErrHostShutdown
 	}
-	raw, st := craneHostQuery(h.core.cHost, craneQueryDialectManifest, 0)
-	h.core.hostMu.RUnlock()
+	raw, st := craneHostQuery(ch, craneQueryDialectManifest, 0)
+	release()
 	if st != 0 || len(raw) == 0 {
 		return DialectManifest{}, fmt.Errorf("fyrebridge: query dialect manifest failed (status=%d)", st)
 	}
@@ -1135,13 +1181,12 @@ func (h *LocalVMLMockHost) QueryDialectManifest() (DialectManifest, error) {
 // as JSON via `crane_wire_to_json(CRANE_WIRE_KIND_DIALECT_MANIFEST, ...)`.
 func (h *LocalVMLMockHost) QueryDialectManifestJSON() (string, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return "", ErrHostShutdown
 	}
-	raw, st := craneHostQuery(h.core.cHost, craneQueryDialectManifest, 0)
-	h.core.hostMu.RUnlock()
+	raw, st := craneHostQuery(ch, craneQueryDialectManifest, 0)
+	release()
 	if st != 0 || len(raw) == 0 {
 		return "", fmt.Errorf("fyrebridge: query dialect manifest failed (status=%d)", st)
 	}
@@ -1159,13 +1204,12 @@ func (h *LocalVMLMockHost) RegisterCapabilityID(id string) error {
 	if id == "" {
 		return ErrInvalidArgument
 	}
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ErrHostShutdown
 	}
-	craneHostRegisterCapabilityID(h.core.cHost, id)
-	h.core.hostMu.RUnlock()
+	craneHostRegisterCapabilityID(ch, id)
+	release()
 	return nil
 }
 
@@ -1176,31 +1220,30 @@ func (h *LocalVMLMockHost) UnregisterCapabilityID(id string) error {
 	if id == "" {
 		return ErrInvalidArgument
 	}
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ErrHostShutdown
 	}
-	craneHostUnregisterCapabilityID(h.core.cHost, id)
-	h.core.hostMu.RUnlock()
+	craneHostUnregisterCapabilityID(ch, id)
+	release()
 	return nil
 }
 
 // QueryCapabilityIDs returns the sorted list of capability IDs registered on the host.
 func (h *LocalVMLMockHost) QueryCapabilityIDs() ([]string, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return nil, ErrHostShutdown
 	}
-	raw, st := craneHostQuery(h.core.cHost, craneQueryCapabilityIDs, 0)
-	h.core.hostMu.RUnlock()
+	raw, st := craneHostQuery(ch, craneQueryCapabilityIDs, 0)
+	release()
 	if st != 0 {
 		return nil, fmt.Errorf("fyrebridge: query capability IDs failed (status=%d)", st)
 	}
 	dec := newWireDecoder(raw)
 	ids := dec.strList()
+	dec.expectEOF()
 	return ids, dec.err
 }
 
@@ -1215,13 +1258,12 @@ func (h *LocalVMLMockHost) SetCapabilityHook(fn func(capID, method, payloadJSON 
 // InvokeCapability dispatches a JS->Native capability call through `crane_mock_host_invoke_capability`.
 func (h *LocalVMLMockHost) InvokeCapability(capID, method, payloadJSON string) (string, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return "", ErrHostShutdown
 	}
-	res, st := craneHostInvokeCapability(h.core.cHost, capID, method, payloadJSON)
-	h.core.hostMu.RUnlock()
+	res, st := craneHostInvokeCapability(ch, capID, method, payloadJSON)
+	release()
 	if st != 0 {
 		return "", fmt.Errorf("%w: capability=%q method=%q status=%d", ErrCapabilityFailed, capID, method, st)
 	}
@@ -1239,13 +1281,12 @@ func (h *LocalVMLMockHost) SetNativeFunctionHook(fn func(tabID TabID, nodeID Nod
 // InvokeNativeFunction dispatches a JS->Native function call through `crane_mock_host_invoke_native_function`.
 func (h *LocalVMLMockHost) InvokeNativeFunction(tabID TabID, nodeID NodeID, fnName, argJSON string) (string, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return "", ErrHostShutdown
 	}
-	res, st := craneHostInvokeNativeFunction(h.core.cHost, tabID, nodeID, fnName, argJSON)
-	h.core.hostMu.RUnlock()
+	res, st := craneHostInvokeNativeFunction(ch, tabID, nodeID, fnName, argJSON)
+	release()
 	if st != 0 {
 		if st == 2 {
 			return "", ErrTabNotFound
@@ -1261,13 +1302,12 @@ func (h *LocalVMLMockHost) StartDevTools(opts DevToolsOptions) (DevToolsInfo, er
 	if strings.TrimSpace(opts.Host) == "" {
 		opts.Host = "127.0.0.1"
 	}
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return DevToolsInfo{}, ErrHostShutdown
 	}
-	info, st := craneHostStartDevTools(h.core.cHost, opts)
-	h.core.hostMu.RUnlock()
+	info, st := craneHostStartDevTools(ch, opts)
+	release()
 	if st != 0 {
 		return DevToolsInfo{}, fmt.Errorf("%w: status=%d", ErrDevToolsFailed, st)
 	}
@@ -1285,13 +1325,12 @@ func (h *LocalVMLMockHost) StopDevTools() {
 // QueryDevToolsInfo queries the current DevToolsInfo via `CRANE_QUERY_DEVTOOLS_INFO` (15).
 func (h *LocalVMLMockHost) QueryDevToolsInfo() (DevToolsInfo, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return DevToolsInfo{}, ErrHostShutdown
 	}
-	raw, st := craneHostQuery(h.core.cHost, craneQueryDevToolsInfo, 0)
-	h.core.hostMu.RUnlock()
+	raw, st := craneHostQuery(ch, craneQueryDevToolsInfo, 0)
+	release()
 	if st != 0 {
 		return DevToolsInfo{}, fmt.Errorf("%w: query status=%d", ErrDevToolsFailed, st)
 	}
@@ -1315,13 +1354,12 @@ func (h *LocalVMLMockHost) SetPreferences(prefs UserPreferences) error {
 // SetNetworkReachability reports live network reachability to the host.
 func (h *LocalVMLMockHost) SetNetworkReachability(state ReachabilityState) error {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ErrHostShutdown
 	}
-	craneHostSetNetworkReachability(h.core.cHost, state)
-	h.core.hostMu.RUnlock()
+	craneHostSetNetworkReachability(ch, state)
+	release()
 	return nil
 }
 
@@ -1333,6 +1371,22 @@ func (h *LocalVMLMockHost) SetViewport(tabID TabID, metrics ViewportMetrics) err
 	}
 	events, alive := h.core.withZigCall(func(ch craneHostPtr) {
 		craneHostSetViewport(ch, tabID, metrics)
+	})
+	if !alive {
+		return ErrHostShutdown
+	}
+	h.core.dispatchReactiveCommits(events)
+	return nil
+}
+
+// SetCSSEnv informs the host of tabID's physical TRBL safe-area insets and keyboard height.
+func (h *LocalVMLMockHost) SetCSSEnv(tabID TabID, env CSSEnv) error {
+	defer runtime.KeepAlive(h)
+	if _, err := h.core.lookupTab(tabID); err != nil {
+		return err
+	}
+	events, alive := h.core.withZigCall(func(ch craneHostPtr) {
+		craneHostSetCSSEnv(ch, tabID, env)
 	})
 	if !alive {
 		return ErrHostShutdown
@@ -1356,26 +1410,24 @@ func (h *LocalVMLMockHost) SetVisibility(tabID TabID, visible bool) error {
 // NotifyMemoryPressure notifies the host of OS/runtime memory pressure.
 func (h *LocalVMLMockHost) NotifyMemoryPressure(level MemoryPressureLevel) error {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ErrHostShutdown
 	}
-	craneHostNotifyMemoryPressure(h.core.cHost, level)
-	h.core.hostMu.RUnlock()
+	craneHostNotifyMemoryPressure(ch, level)
+	release()
 	return nil
 }
 
 // FlushStorage triggers persistent storage flushing on the host.
 func (h *LocalVMLMockHost) FlushStorage() error {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ErrHostShutdown
 	}
-	craneHostFlushStorage(h.core.cHost)
-	h.core.hostMu.RUnlock()
+	craneHostFlushStorage(ch)
+	release()
 	return nil
 }
 
@@ -1391,6 +1443,22 @@ func (h *LocalVMLMockHost) EmitConsole(level ConsoleLevel, message string) {
 	for _, ev := range events {
 		if ev.kind == queuedEventConsole && ev.hasConsole {
 			h.core.emitConsole(ev.consoleEv)
+		}
+	}
+}
+
+// EmitFontFace emits a `CRANE_EVENT_FONT_FACE` (kind=7) event through the host.
+func (h *LocalVMLMockHost) EmitFontFace(ff FontFacePayload) {
+	defer runtime.KeepAlive(h)
+	events, alive := h.core.withZigCall(func(ch craneHostPtr) {
+		craneHostEmitFontFace(ch, ff)
+	})
+	if !alive {
+		return
+	}
+	for _, ev := range events {
+		if ev.kind == queuedEventFontFace {
+			h.core.emitFontFace(ev.fontFace)
 		}
 	}
 }
@@ -1417,13 +1485,12 @@ type HostSummary struct {
 // QuerySummary queries live host telemetry via `CRANE_QUERY_SUMMARY` (1).
 func (h *LocalVMLMockHost) QuerySummary() (HostSummary, error) {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	if h.core.cHost == nil {
-		h.core.hostMu.RUnlock()
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return HostSummary{}, ErrHostShutdown
 	}
-	raw, st := craneHostQuery(h.core.cHost, craneQuerySummary, 0)
-	h.core.hostMu.RUnlock()
+	raw, st := craneHostQuery(ch, craneQuerySummary, 0)
+	release()
 	if st != 0 {
 		return HostSummary{}, fmt.Errorf("fyrebridge: query summary failed (status=%d)", st)
 	}
@@ -1454,9 +1521,12 @@ func (h *LocalVMLMockHost) QuerySummary() (HostSummary, error) {
 // NodeSnapshot returns an independent deep copy of tabID's live DOM tree.
 func (h *LocalVMLMockHost) NodeSnapshot(tabID TabID) *SubtreeNode {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	defer h.core.hostMu.RUnlock()
-	return h.core.queryTabTreeLocked(tabID)
+	ch, release := h.core.acquireHost()
+	if ch == nil {
+		return nil
+	}
+	defer release()
+	return h.core.queryTabTreeLocked(ch, tabID)
 }
 
 // CurrentURL returns the current URL loaded in tabID.
@@ -1503,12 +1573,12 @@ func (h *LocalVMLMockHost) HistoryLength(tabID TabID) int {
 // LastAcceptHeader returns the exact RFC 9110 Accept header sent on tabID's last route fetch.
 func (h *LocalVMLMockHost) LastAcceptHeader(tabID TabID) string {
 	defer runtime.KeepAlive(h)
-	h.core.hostMu.RLock()
-	defer h.core.hostMu.RUnlock()
-	if h.core.cHost == nil {
+	ch, release := h.core.acquireHost()
+	if ch == nil {
 		return ""
 	}
-	raw, st := craneHostQuery(h.core.cHost, craneQueryLastAcceptHeader, tabID)
+	defer release()
+	raw, st := craneHostQuery(ch, craneQueryLastAcceptHeader, tabID)
 	if st != 0 || len(raw) == 0 {
 		return ""
 	}
@@ -1607,29 +1677,49 @@ func (h *LocalVMLMockHost) OnConsole(fn func(ConsoleEvent)) func() {
 	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.consoleListeners, fn)
 }
 
+// OnFontFace registers a listener invoked when `CRANE_EVENT_FONT_FACE` (kind=7) fires.
+func (h *LocalVMLMockHost) OnFontFace(fn func(FontFacePayload)) func() {
+	defer runtime.KeepAlive(h)
+	return addListener(&h.core.mu, &h.core.nextListenerID, &h.core.fontFaceListeners, fn)
+}
+
 // MARK: - Core Locking, Callbacks & Dispatch
 
-func (c *mockHostCore) withHost(fn func(ch craneHostPtr)) {
-	c.hostMu.RLock()
-	if c.cHost != nil {
-		fn(c.cHost)
+func (c *mockHostCore) acquireHost() (craneHostPtr, func()) {
+	c.hostMu.Lock()
+	if c.closed || c.cHost == nil {
+		c.hostMu.Unlock()
+		return nil, nil
 	}
-	c.hostMu.RUnlock()
+	ch := c.cHost
+	c.inFlight.Add(1)
+	c.hostMu.Unlock()
+	return ch, c.inFlight.Done
+}
+
+func (c *mockHostCore) withHost(fn func(ch craneHostPtr)) {
+	ch, release := c.acquireHost()
+	if ch == nil {
+		return
+	}
+	defer release()
+	fn(ch)
 }
 
 func (c *mockHostCore) withZigCall(fn func(ch craneHostPtr)) ([]queuedHostEvent, bool) {
-	c.hostMu.RLock()
-	if c.cHost == nil {
-		c.hostMu.RUnlock()
+	ch, release := c.acquireHost()
+	if ch == nil {
 		return nil, false
 	}
+	defer release()
+
 	c.zigCallMu.Lock()
 	c.mu.Lock()
 	c.pendingEvents = c.pendingEvents[:0]
-	c.lastDynamicRoute, c.hasLastDynamicVML = "", false
+	c.lastDynamicRoute, c.lastDynamicKeys, c.hasLastDynamicVML = "", nil, false
 	c.mu.Unlock()
 
-	fn(c.cHost)
+	fn(ch)
 
 	c.mu.Lock()
 	events := append([]queuedHostEvent(nil), c.pendingEvents...)
@@ -1637,7 +1727,6 @@ func (c *mockHostCore) withZigCall(fn func(ch craneHostPtr)) ([]queuedHostEvent,
 	c.mu.Unlock()
 
 	c.zigCallMu.Unlock()
-	c.hostMu.RUnlock()
 	return events, true
 }
 
@@ -1650,28 +1739,37 @@ func (c *mockHostCore) runNavigationCall(
 	fn func(ch craneHostPtr),
 ) ([]queuedHostEvent, bool) {
 	var events []queuedHostEvent
-	c.hostMu.RLock()
-	if c.cHost == nil {
-		c.hostMu.RUnlock()
+	ch, release := c.acquireHost()
+	if ch == nil {
 		return nil, false
 	}
+	defer release()
+
 	c.zigCallMu.Lock()
 	c.mu.Lock()
 	c.pendingEvents = c.pendingEvents[:0]
-	c.lastDynamicRoute, c.hasLastDynamicVML = "", false
+	c.lastDynamicRoute, c.lastDynamicKeys, c.hasLastDynamicVML = "", nil, false
 	c.mu.Unlock()
 
-	fn(c.cHost)
+	fn(ch)
 
 	c.mu.Lock()
 	events = append([]queuedHostEvent(nil), c.pendingEvents...)
 	c.pendingEvents = c.pendingEvents[:0]
-	dynVML, hadDyn := c.lastDynamicRoute, c.hasLastDynamicVML
-	c.lastDynamicRoute, c.hasLastDynamicVML = "", false
+	dynVML, dynKeys, hadDyn := c.lastDynamicRoute, c.lastDynamicKeys, c.hasLastDynamicVML
+	c.lastDynamicRoute, c.lastDynamicKeys, c.hasLastDynamicVML = "", nil, false
 	c.mu.Unlock()
 
-	hist, hasHist := c.queryTabHistoryLocked(tabID)
-	offlineNow := craneHostIsSimulatedOffline(c.cHost)
+	hist, hasHist := c.queryTabHistoryLocked(ch, tabID)
+	offlineNow := craneHostIsSimulatedOffline(ch)
+
+	// Register offline cache entries for dynamic routes outside the Zig callback
+	// (never re-entering crane_mock_host_register_route from goCraneDynamicRoute).
+	if hadDyn && !offlineNow && dynVML != "" && !eventsHaveFailure(events) {
+		for _, k := range dynKeys {
+			craneHostRegisterRoute(ch, k, dynVML, true)
+		}
+	}
 
 	vmlUsed := dynVML
 	if !hadDyn {
@@ -1685,13 +1783,12 @@ func (c *mockHostCore) runNavigationCall(
 		}
 		c.mu.Unlock()
 		for _, k := range keys {
-			craneHostRegisterRoute(c.cHost, k, vmlUsed, true)
+			craneHostRegisterRoute(ch, k, vmlUsed, true)
 		}
 	}
-	c.postProcessNavigationEventsLocked(tab, rawURL, vmlUsed, offlineNow, hint, hist, hasHist, events)
+	c.postProcessNavigationEventsLocked(ch, tab, rawURL, vmlUsed, offlineNow, hint, hist, hasHist, events)
 
 	c.zigCallMu.Unlock()
-	c.hostMu.RUnlock()
 	return events, true
 }
 
@@ -1704,29 +1801,29 @@ func (c *mockHostCore) runNavigationCallWithVML(
 	fn func(ch craneHostPtr),
 ) ([]queuedHostEvent, bool) {
 	var events []queuedHostEvent
-	c.hostMu.RLock()
-	if c.cHost == nil {
-		c.hostMu.RUnlock()
+	ch, release := c.acquireHost()
+	if ch == nil {
 		return nil, false
 	}
+	defer release()
+
 	c.zigCallMu.Lock()
 	c.mu.Lock()
 	c.pendingEvents = c.pendingEvents[:0]
 	c.mu.Unlock()
 
-	fn(c.cHost)
+	fn(ch)
 
 	c.mu.Lock()
 	events = append([]queuedHostEvent(nil), c.pendingEvents...)
 	c.pendingEvents = c.pendingEvents[:0]
 	c.mu.Unlock()
 
-	hist, hasHist := c.queryTabHistoryLocked(tabID)
-	offlineNow := craneHostIsSimulatedOffline(c.cHost)
-	c.postProcessNavigationEventsLocked(tab, rawURL, vml, offlineNow, hint, hist, hasHist, events)
+	hist, hasHist := c.queryTabHistoryLocked(ch, tabID)
+	offlineNow := craneHostIsSimulatedOffline(ch)
+	c.postProcessNavigationEventsLocked(ch, tab, rawURL, vml, offlineNow, hint, hist, hasHist, events)
 
 	c.zigCallMu.Unlock()
-	c.hostMu.RUnlock()
 	return events, true
 }
 
@@ -1788,6 +1885,14 @@ func (c *mockHostCore) onCraneEvent(kind uint32, tabID TabID, payload []byte) {
 				hasDiag:    hasDiag,
 			})
 		}
+	case craneEventFontFace:
+		if ff, err := DecodeFontFacePayloadWire(payload); err == nil {
+			c.appendEvent(queuedHostEvent{
+				kind:     queuedEventFontFace,
+				tabID:    tabID,
+				fontFace: ff,
+			})
+		}
 	}
 }
 
@@ -1819,6 +1924,7 @@ func (c *mockHostCore) appendEvent(ev queuedHostEvent) {
 }
 
 func (c *mockHostCore) postProcessNavigationEventsLocked(
+	ch craneHostPtr,
 	tab *mockTabMeta,
 	docURL, vmlUsed string,
 	offline bool,
@@ -1862,19 +1968,35 @@ func (c *mockHostCore) postProcessNavigationEventsLocked(
 				}
 				c.mu.Unlock()
 
-				if lifecycleStore != nil && rr.Root.Kind == NodeKindElement && rr.Root.Tag == "vml" {
+				ingestedFromRoot := false
+				if rr.Root.Kind == NodeKindElement && rr.Root.Tag == "vml" {
 					for _, child := range rr.Root.Children {
 						if child != nil && child.Kind == NodeKindElement && child.Tag == "head" {
+							ingestedFromRoot = true
 							var syntheticID NodeID = 1
 							head := extractHeadMetadata(child, func() NodeID { id := syntheticID; syntheticID++; return id })
-							if len(head.Templates) > 0 {
+							if lifecycleStore != nil && len(head.Templates) > 0 {
 								lifecycleStore.IngestHead(docURL, head)
 							}
 							break
 						}
 					}
 				}
-				if extra := c.inspectDocumentLinksLocked(rr.Root, docURL, activeDialect, offline); len(extra) > 0 {
+				// In crane-mock v0.3.0, LoadVML/Navigate extracts <head> into envelope
+				// metadata and emits <body> as the rendered root. Inspect vmlUsed's
+				// <head> so lifecycle templates, stylesheet PWA caching, and dialect
+				// mismatch diagnostics stay authoritative.
+				if !ingestedFromRoot && vmlUsed != "" {
+					if parsedDoc, err := ParseVML(vmlUsed); err == nil && parsedDoc.IsFullDocument {
+						if lifecycleStore != nil && len(parsedDoc.Head.Templates) > 0 {
+							lifecycleStore.IngestHead(docURL, parsedDoc.Head)
+						}
+						if extra := c.inspectHeadStylesheetsLocked(ch, parsedDoc.Head.Stylesheets, docURL, activeDialect, offline); len(extra) > 0 {
+							events[i].commit.Diagnostics = append(events[i].commit.Diagnostics, extra...)
+						}
+					}
+				}
+				if extra := c.inspectDocumentLinksLocked(ch, rr.Root, docURL, activeDialect, offline); len(extra) > 0 {
 					events[i].commit.Diagnostics = append(events[i].commit.Diagnostics, extra...)
 				}
 			}
@@ -1889,7 +2011,33 @@ func (c *mockHostCore) postProcessNavigationEventsLocked(
 	}
 }
 
-func (c *mockHostCore) inspectDocumentLinksLocked(root *SubtreeNode, docURL, activeDialect string, offline bool) []Diagnostic {
+func (c *mockHostCore) inspectHeadStylesheetsLocked(ch craneHostPtr, links []StylesheetLink, docURL, activeDialect string, offline bool) []Diagnostic {
+	if len(links) == 0 {
+		return nil
+	}
+	var diags []Diagnostic
+	for _, ln := range links {
+		href := strings.TrimSpace(ln.Href)
+		if href == "" {
+			continue
+		}
+		linkType := strings.TrimSpace(ln.Type)
+		if linkType != "" && !IsVSSContentTypeCompatible(linkType, activeDialect) {
+			diags = append(diags, Diagnostic{
+				Severity: DiagnosticInfo,
+				Code:     "VSS_DIALECT_MISMATCH",
+				Message:  fmt.Sprintf("skipped <link> stylesheet '%s' with foreign dialect type '%s' (active dialect: '%s')", href, linkType, activeDialect),
+			})
+		} else if !offline {
+			if resolved, safe := SanitizeVSSURL(href, docURL); safe {
+				c.autoCacheOnlineStylesheetLocked(ch, resolved, href)
+			}
+		}
+	}
+	return diags
+}
+
+func (c *mockHostCore) inspectDocumentLinksLocked(ch craneHostPtr, root *SubtreeNode, docURL, activeDialect string, offline bool) []Diagnostic {
 	if root == nil {
 		return nil
 	}
@@ -1924,7 +2072,7 @@ func (c *mockHostCore) inspectDocumentLinksLocked(root *SubtreeNode, docURL, act
 						})
 					} else if !offline {
 						if resolved, safe := SanitizeVSSURL(href, docURL); safe {
-							c.autoCacheOnlineStylesheetLocked(resolved, href)
+							c.autoCacheOnlineStylesheetLocked(ch, resolved, href)
 						}
 					}
 				}
@@ -1939,7 +2087,7 @@ func (c *mockHostCore) inspectDocumentLinksLocked(root *SubtreeNode, docURL, act
 	return diags
 }
 
-func (c *mockHostCore) autoCacheOnlineStylesheetLocked(resolvedURL, rawHref string) {
+func (c *mockHostCore) autoCacheOnlineStylesheetLocked(ch craneHostPtr, resolvedURL, rawHref string) {
 	keys := candidateLookupKeys(resolvedURL)
 	if rawHref != "" {
 		keys = append(keys, rawHref)
@@ -1962,9 +2110,9 @@ func (c *mockHostCore) autoCacheOnlineStylesheetLocked(resolvedURL, rawHref stri
 		c.cachedStylesheets[k] = sheet
 	}
 	c.mu.Unlock()
-	if c.cHost != nil {
+	if ch != nil {
 		for _, k := range keys {
-			craneHostRegisterStylesheet(c.cHost, k, sheet.contentType, sheet.body, true)
+			craneHostRegisterStylesheet(ch, k, sheet.contentType, sheet.body, true)
 		}
 	}
 }
@@ -2001,6 +2149,8 @@ func (c *mockHostCore) dispatchNavigationEvents(tabID TabID, tab *mockTabMeta, r
 		switch ev.kind {
 		case queuedEventCommit:
 			c.emitCommit(ev.commit)
+		case queuedEventFontFace:
+			c.emitFontFace(ev.fontFace)
 		case queuedEventNavigation:
 			committed = true
 			if ev.nav.URL != "" {
@@ -2055,6 +2205,8 @@ func (c *mockHostCore) dispatchReactiveCommits(events []queuedHostEvent) {
 				pendingDiags = nil
 			}
 			c.emitCommit(commit)
+		case queuedEventFontFace:
+			c.emitFontFace(ev.fontFace)
 		}
 	}
 }
@@ -2131,6 +2283,12 @@ func (c *mockHostCore) emitConsole(ev ConsoleEvent) {
 	}
 }
 
+func (c *mockHostCore) emitFontFace(ff FontFacePayload) {
+	for _, l := range snapshotListeners(&c.mu, c.fontFaceListeners) {
+		l.fn(ff)
+	}
+}
+
 // MARK: - Query & Lookup Helpers
 
 func (c *mockHostCore) lookupTab(tabID TabID) (*mockTabMeta, error) {
@@ -2143,11 +2301,11 @@ func (c *mockHostCore) lookupTab(tabID TabID) (*mockTabMeta, error) {
 	return tab, nil
 }
 
-func (c *mockHostCore) queryTabTreeLocked(tabID TabID) *SubtreeNode {
-	if c.cHost == nil {
+func (c *mockHostCore) queryTabTreeLocked(ch craneHostPtr, tabID TabID) *SubtreeNode {
+	if ch == nil {
 		return nil
 	}
-	raw, st := craneHostQuery(c.cHost, craneQueryTabTree, tabID)
+	raw, st := craneHostQuery(ch, craneQueryTabTree, tabID)
 	if st != 0 || len(raw) == 0 {
 		return nil
 	}
@@ -2159,16 +2317,19 @@ func (c *mockHostCore) queryTabTreeLocked(tabID TabID) *SubtreeNode {
 }
 
 func (c *mockHostCore) queryTabHistory(tabID TabID) (wireTabHistory, bool) {
-	c.hostMu.RLock()
-	defer c.hostMu.RUnlock()
-	return c.queryTabHistoryLocked(tabID)
-}
-
-func (c *mockHostCore) queryTabHistoryLocked(tabID TabID) (wireTabHistory, bool) {
-	if c.cHost == nil {
+	ch, release := c.acquireHost()
+	if ch == nil {
 		return wireTabHistory{}, false
 	}
-	raw, st := craneHostQuery(c.cHost, craneQueryTabHistory, tabID)
+	defer release()
+	return c.queryTabHistoryLocked(ch, tabID)
+}
+
+func (c *mockHostCore) queryTabHistoryLocked(ch craneHostPtr, tabID TabID) (wireTabHistory, bool) {
+	if ch == nil {
+		return wireTabHistory{}, false
+	}
+	raw, st := craneHostQuery(ch, craneQueryTabHistory, tabID)
 	if st != 0 || len(raw) == 0 {
 		return wireTabHistory{}, false
 	}
@@ -2231,8 +2392,8 @@ func opsNeedTreeSnapshot(ops []RenderOp) bool {
 	return false
 }
 
-func (c *mockHostCore) allocateSubtreeIDsLocked(tabID TabID, node *SubtreeNode) {
-	if node == nil || c.cHost == nil {
+func (c *mockHostCore) allocateSubtreeIDsLocked(ch craneHostPtr, tabID TabID, node *SubtreeNode) {
+	if node == nil || ch == nil {
 		return
 	}
 	var missing []*SubtreeNode
@@ -2255,7 +2416,7 @@ func (c *mockHostCore) allocateSubtreeIDsLocked(tabID TabID, node *SubtreeNode) 
 	if len(missing) == 0 {
 		return
 	}
-	if base, ok := craneHostAllocateNodeIDs(c.cHost, tabID, uint64(len(missing))); ok {
+	if base, ok := craneHostAllocateNodeIDs(ch, tabID, uint64(len(missing))); ok {
 		for i, n := range missing {
 			n.ID = base + NodeID(i)
 		}
@@ -2263,6 +2424,7 @@ func (c *mockHostCore) allocateSubtreeIDsLocked(tabID TabID, node *SubtreeNode) 
 }
 
 func (c *mockHostCore) translateGoOpsToWireLocked(
+	ch craneHostPtr,
 	tabID TabID,
 	tab *mockTabMeta,
 	shadowTree *SubtreeNode,
@@ -2275,7 +2437,7 @@ func (c *mockHostCore) translateGoOpsToWireLocked(
 		switch o := op.(type) {
 		case ReplaceRootOp:
 			cloned := o.Root.Clone()
-			c.allocateSubtreeIDsLocked(tabID, cloned)
+			c.allocateSubtreeIDsLocked(ch, tabID, cloned)
 			c.mu.Lock()
 			tab.detached = make(map[NodeID]*SubtreeNode)
 			c.mu.Unlock()
@@ -2285,7 +2447,7 @@ func (c *mockHostCore) translateGoOpsToWireLocked(
 		case CreateNodeOp:
 			if o.Node != nil {
 				cloned := o.Node.Clone()
-				c.allocateSubtreeIDsLocked(tabID, cloned)
+				c.allocateSubtreeIDsLocked(ch, tabID, cloned)
 				c.mu.Lock()
 				tab.detached[cloned.ID] = cloned
 				c.mu.Unlock()
@@ -2300,7 +2462,7 @@ func (c *mockHostCore) translateGoOpsToWireLocked(
 			if parent == nil {
 				continue
 			}
-			child := c.resolveInsertChildLocked(tabID, tab, shadowTree, parent, o)
+			child := c.resolveInsertChildLocked(ch, tabID, tab, shadowTree, parent, o)
 			if child == nil {
 				continue
 			}
@@ -2363,7 +2525,12 @@ func (c *mockHostCore) translateGoOpsToWireLocked(
 				continue
 			}
 			cp := o.State
-			wireOps = append(wireOps, wireRenderOp{Tag: wireOpSetControlState, NodeID: o.NodeID, ControlState: controlStateToWire(&cp)})
+			wireOps = append(wireOps, wireRenderOp{
+				Tag:                      wireOpSetControlState,
+				NodeID:                   o.NodeID,
+				ControlState:             controlStateToWire(&cp),
+				AcknowledgedEditRevision: o.AcknowledgedEditRevision,
+			})
 
 		case SetFocusOp:
 			var focusID *NodeID
@@ -2411,10 +2578,10 @@ func (c *mockHostCore) translateGoOpsToWireLocked(
 	return wireOps, passthrough
 }
 
-func (c *mockHostCore) resolveInsertChildLocked(tabID TabID, tab *mockTabMeta, shadowTree, parent *SubtreeNode, o InsertChildOp) *SubtreeNode {
+func (c *mockHostCore) resolveInsertChildLocked(ch craneHostPtr, tabID TabID, tab *mockTabMeta, shadowTree, parent *SubtreeNode, o InsertChildOp) *SubtreeNode {
 	if o.Node != nil {
 		child := o.Node.Clone()
-		c.allocateSubtreeIDsLocked(tabID, child)
+		c.allocateSubtreeIDsLocked(ch, tabID, child)
 		c.mu.Lock()
 		delete(tab.detached, child.ID)
 		c.mu.Unlock()
@@ -2555,9 +2722,16 @@ func renderCommitFromWire(wc wireRenderCommit) RenderCommit {
 			ops = append(ops, SetTextOp{NodeID: wop.NodeID, Text: wop.Text})
 		case wireOpSetControlState:
 			if cs := controlStateFromWire(wop.ControlState); cs != nil {
-				ops = append(ops, SetControlStateOp{NodeID: wop.NodeID, State: *cs})
+				ops = append(ops, SetControlStateOp{
+					NodeID:                   wop.NodeID,
+					State:                    *cs,
+					AcknowledgedEditRevision: wop.AcknowledgedEditRevision,
+				})
 			} else {
-				ops = append(ops, SetControlStateOp{NodeID: wop.NodeID})
+				ops = append(ops, SetControlStateOp{
+					NodeID:                   wop.NodeID,
+					AcknowledgedEditRevision: wop.AcknowledgedEditRevision,
+				})
 			}
 		case wireOpSetFocus:
 			var nid NodeID

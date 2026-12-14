@@ -1,11 +1,13 @@
 package fyrebridge
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../third_party/crane-mock/include
-#cgo darwin,arm64 LDFLAGS: ${SRCDIR}/../../third_party/crane-mock/lib/macos-arm64/libcrane_mock.a
-#cgo darwin,amd64 LDFLAGS: ${SRCDIR}/../../third_party/crane-mock/lib/macos-x86_64/libcrane_mock.a
-#cgo linux,amd64 LDFLAGS: ${SRCDIR}/../../third_party/crane-mock/lib/linux-x86_64/libcrane_mock.a -lm -lpthread
-#cgo linux,arm64 LDFLAGS: ${SRCDIR}/../../third_party/crane-mock/lib/linux-aarch64/libcrane_mock.a -lm -lpthread
+#cgo CFLAGS: -I${SRCDIR}/../../include
+#cgo darwin,arm64 LDFLAGS: ${SRCDIR}/../../native/macos-arm64/libcrane_mock.a
+#cgo darwin,amd64 LDFLAGS: ${SRCDIR}/../../native/macos-x86_64/libcrane_mock.a
+#cgo linux,amd64 LDFLAGS: ${SRCDIR}/../../native/linux-x86_64/libcrane_mock.a -lm -lpthread
+#cgo linux,arm64 LDFLAGS: ${SRCDIR}/../../native/linux-aarch64/libcrane_mock.a -lm -lpthread
+#cgo windows,amd64 LDFLAGS: ${SRCDIR}/../../native/windows-x86_64/libcrane_mock.a
+#cgo windows,arm64 LDFLAGS: ${SRCDIR}/../../native/windows-aarch64/libcrane_mock.a
 
 #include "crane_mock.h"
 #include <stdint.h>
@@ -75,6 +77,7 @@ crane_mock_host_t *fyre_host_create(
     uintptr_t event_handle
 );
 
+void fyre_host_clear_delegate(crane_mock_host_t *host);
 void fyre_host_set_input_hook(crane_mock_host_t *host, uintptr_t hook_handle);
 void fyre_host_set_dialog_hook(crane_mock_host_t *host, uintptr_t hook_handle);
 
@@ -247,6 +250,17 @@ void fyre_host_emit_console(
 void fyre_host_emit_navigation(
     crane_mock_host_t *host,
     const uint8_t *nav_ptr, size_t nav_len
+);
+
+void fyre_host_emit_font_face(
+    crane_mock_host_t *host,
+    const uint8_t *ff_ptr, size_t ff_len
+);
+
+void fyre_host_set_css_env(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    const uint8_t *env_ptr, size_t env_len
 );
 
 void fyre_geometry_update_node(
@@ -762,6 +776,10 @@ func craneHostStart(host craneHostPtr) bool {
 	return C.crane_mock_host_start(host) == C.CRANE_MOCK_OK
 }
 
+func craneHostClearDelegate(host craneHostPtr) {
+	C.fyre_host_clear_delegate(host)
+}
+
 func craneHostShutdown(host craneHostPtr) {
 	C.crane_mock_host_shutdown(host)
 }
@@ -1091,6 +1109,18 @@ func craneHostEmitNavigation(host craneHostPtr, nav wireNavigationEvent) {
 	enc.writeNavigationEvent(nav)
 	p, l := bytesArg(enc.bytes())
 	C.fyre_host_emit_navigation(host, p, l)
+}
+
+func craneHostEmitFontFace(host craneHostPtr, ff FontFacePayload) {
+	raw := EncodeFontFacePayloadWire(ff)
+	p, l := bytesArg(raw)
+	C.fyre_host_emit_font_face(host, p, l)
+}
+
+func craneHostSetCSSEnv(host craneHostPtr, tabID TabID, env CSSEnv) {
+	raw := EncodeCSSEnvWire(env)
+	p, l := bytesArg(raw)
+	C.fyre_host_set_css_env(host, C.crane_tab_id(tabID), p, l)
 }
 
 // ---- GeometrySnapshot Wrappers (All 14 crane_geometry_* Functions) ----

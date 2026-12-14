@@ -13,7 +13,7 @@ import (
 	"charm.land/lipgloss/v2/table"
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // RenderContext carries viewport dimensions, terminal capabilities, focus state,
@@ -21,6 +21,7 @@ import (
 type RenderContext struct {
 	Width            int
 	Height           int
+	ScrollOffset     int
 	Profile          fyrebridge.ClientProfile
 	FocusedNodeID    fyrebridge.NodeID
 	Tick             int
@@ -267,6 +268,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	}
 
 	ctx := NewRenderContext(width, height, profile, session.FocusedNodeID(), tick)
+	ctx.ScrollOffset = session.ScrollOffset()
 	ctx.SelectedRows = session.snapshotSelectedRows()
 	ctx.TextCursors = session.snapshotTextCursors()
 	ctx.Store = session.Store
@@ -281,6 +283,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	// Consume pending document-level ScrollToOp before laying out the viewport.
 	if docScroll, ok := session.Store.ConsumePendingDocScroll(); ok {
 		session.SetScrollOffset(int(math.Round(docScroll.Y)))
+		ctx.ScrollOffset = session.ScrollOffset()
 	}
 
 	isFrozen := session.IsShowingFrozenSnapshot()
@@ -288,7 +291,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	if isFrozen {
 		body = unwrapBody(session.FrozenRoot())
 	} else {
-		body = session.Store.Body()
+		body = session.Store.BodySnapshot()
 	}
 
 	var baseBlock renderedBlock
@@ -340,7 +343,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 	switch session.PresentationHint() {
 	case fyrebridge.PresentationSheet:
 		sheetW := minInt(maxInt(24, width-4), 76)
-		sheetTitle := strings.TrimSpace(session.Title())
+		sheetTitle := SanitizeTerminalText(strings.TrimSpace(session.Title()), true)
 		headerText := "━━━ SHEET ━━━"
 		if !ctx.palette.unicode {
 			headerText = "--- SHEET ---"
@@ -358,7 +361,7 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 		wrapped := wrapStyleBlock(sheetStyle, sheetBody)
 		finalBlock = placeBlock(width, maxInt(height, lipgloss.Height(wrapped.text)), lipgloss.Center, lipgloss.Center, wrapped)
 	case fyrebridge.PresentationFullScreenCover:
-		coverTitle := strings.TrimSpace(session.Title())
+		coverTitle := SanitizeTerminalText(strings.TrimSpace(session.Title()), true)
 		banner := "FULL SCREEN COVER"
 		if coverTitle != "" {
 			banner = coverTitle + " · FULL SCREEN COVER"
@@ -524,10 +527,8 @@ func RenderSession(engine *Engine, session *TabSession, width, height, tick int)
 				continue
 			}
 			var txtPtr *string
-			if n := session.Store.Node(h.NodeID); n != nil {
-				if t := strings.TrimSpace(n.TextContent()); t != "" {
-					txtPtr = &t
-				}
+			if t := strings.TrimSpace(session.Store.NodeTextContent(h.NodeID)); t != "" {
+				txtPtr = &t
 			}
 			session.Geometry.UpdateNode(
 				h.NodeID,
@@ -716,8 +717,10 @@ func renderElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	var blk renderedBlock
 	switch node.Tag {
 	// Layouts
-	case "VStack", "Column":
+	case "VStack", "Column", "Group":
 		blk = renderVStackBlock(node, ctx, maxWidth, 0)
+	case "LazyVStack":
+		blk = renderLazyVStackBlock(node, ctx, maxWidth)
 	case "HStack", "Row":
 		blk = renderHStackBlock(node, ctx, maxWidth)
 	case "ZStack", "Overlay":
@@ -731,7 +734,7 @@ func renderElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	case "Grid":
 		blk = renderGridBlock(node, ctx, maxWidth)
 	case "Spacer":
-		blk = renderedBlock{text: renderSpacer(node)}
+		blk = renderedBlock{text: renderSpacer(node, ctx)}
 	case "Divider", "Rule":
 		blk = renderedBlock{text: renderDivider(node, ctx, maxWidth)}
 	case "ScrollView", "Viewport":
@@ -931,11 +934,129 @@ func renderVStackBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	} else if hints.HasGap {
 		gap = hints.Gap
 	}
+	if gap > 16 {
+		gap = 16
+	}
 
 	align := parseHorizontalPos(attrOr(node, "alignment", hints.Align))
 
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, false)
 	content := renderVerticalChildrenBlock(node.Children, ctx, innerW, gap, align)
+
+	if hasBoxVisuals(style, hints) {
+		if hints.Width > 0 || hints.HasBorder {
+			style = style.Width(blockW)
+		}
+		return wrapStyleBlock(style, content)
+	}
+	return content
+}
+
+func computeRowWindow(totalRows, anchorRow, windowSize int) (start, end int) {
+	if windowSize <= 0 {
+		windowSize = 24
+	}
+	if totalRows <= windowSize {
+		return 0, totalRows
+	}
+	if anchorRow < 0 {
+		anchorRow = 0
+	}
+	if anchorRow >= totalRows {
+		anchorRow = totalRows - 1
+	}
+	start = anchorRow - windowSize/3
+	if start < 0 {
+		start = 0
+	}
+	if start+windowSize > totalRows {
+		start = totalRows - windowSize
+	}
+	return start, start + windowSize
+}
+
+func viewportRowWindowSize(ctx *RenderContext) int {
+	h := 24
+	if ctx != nil && ctx.Height > 0 {
+		h = ctx.Height + 4
+	}
+	if h < 24 {
+		h = 24
+	}
+	if h > 64 {
+		h = 64
+	}
+	return h
+}
+
+func renderLazyVStackBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
+	style, hints := resolveNodeStyle(node, lipgloss.NewStyle(), ctx)
+
+	gap := 0
+	if v, ok := node.Attr("spacing"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			gap = n
+		}
+	} else if v, ok := node.Attr("gap"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			gap = n
+		}
+	} else if hints.HasGap {
+		gap = hints.Gap
+	}
+	if gap > 16 {
+		gap = 16
+	}
+
+	align := parseHorizontalPos(attrOr(node, "alignment", hints.Align))
+	blockW, innerW := computeContainerWidths(style, hints, maxWidth, false)
+
+	visual := make([]*fyrebridge.SubtreeNode, 0, len(node.Children))
+	for _, ch := range node.Children {
+		if ch == nil {
+			continue
+		}
+		if ch.Kind == fyrebridge.NodeKindText && strings.TrimSpace(ch.Text) == "" {
+			continue
+		}
+		visual = append(visual, ch)
+	}
+	if len(visual) == 0 {
+		return renderedBlock{}
+	}
+
+	windowSize := viewportRowWindowSize(ctx)
+	anchor := 0
+	if ctx != nil {
+		if idx, ok := ctx.SelectedRows[node.ID]; ok && idx >= 0 {
+			anchor = idx
+		} else if ctx.Store != nil && node.ID != 0 {
+			if pos, ok := ctx.Store.ScrollPosition(node.ID); ok && pos.Y > 0 {
+				anchor = int(math.Round(pos.Y))
+			}
+		}
+		if anchor == 0 && ctx.ScrollOffset > 0 {
+			anchor = ctx.ScrollOffset
+		}
+	}
+	start, end := computeRowWindow(len(visual), anchor, windowSize)
+	parts := make([]renderedBlock, 0, (end-start)+2)
+	if start > 0 {
+		note := fmt.Sprintf("… %d items above", start)
+		parts = append(parts, renderedBlock{text: ctx.palette.applyFg(lipgloss.NewStyle().Faint(true), ctx.palette.fgMuted).Render(note)})
+	}
+	for i := start; i < end; i++ {
+		rendered := renderNodeBlock(visual[i], ctx, innerW)
+		if rendered.text == "" && visual[i].Tag != "Spacer" {
+			continue
+		}
+		parts = append(parts, rendered)
+	}
+	if end < len(visual) {
+		note := fmt.Sprintf("… %d items below", len(visual)-end)
+		parts = append(parts, renderedBlock{text: ctx.palette.applyFg(lipgloss.NewStyle().Faint(true), ctx.palette.fgMuted).Render(note)})
+	}
+	content := joinVerticalBlocks(align, gap, parts)
 
 	if hasBoxVisuals(style, hints) {
 		if hints.Width > 0 || hints.HasBorder {
@@ -977,6 +1098,9 @@ func renderHStackBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 		}
 	} else if hints.HasGap {
 		gap = hints.Gap
+	}
+	if gap > 16 {
+		gap = 16
 	}
 
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, false)
@@ -1105,6 +1229,9 @@ func renderBoxBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 	}
 	if pAttr, ok := node.Attr("padding"); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(pAttr)); err == nil && n >= 0 {
+			if n > 16 {
+				n = 16
+			}
 			style = style.Padding(n)
 		}
 	}
@@ -1120,9 +1247,12 @@ func renderBoxBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 	} else if hints.HasGap {
 		gap = hints.Gap
 	}
+	if gap > 16 {
+		gap = 16
+	}
 
 	var sections []renderedBlock
-	if title := attrOr(node, "title", ""); title != "" {
+	if title := SanitizeTerminalText(attrOr(node, "title", ""), true); title != "" {
 		titleStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent)
 		sections = append(sections, renderedBlock{text: titleStyle.MaxWidth(innerW).Render(title)})
 	}
@@ -1149,6 +1279,9 @@ func renderGridBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 			reqCols = n
 		}
 	}
+	if reqCols > 16 {
+		reqCols = 16
+	}
 	gap := 2
 	if gAttr, ok := node.Attr("spacing"); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(gAttr)); err == nil && n >= 0 {
@@ -1158,6 +1291,9 @@ func renderGridBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 		if n, err := strconv.Atoi(strings.TrimSpace(gAttr)); err == nil && n >= 0 {
 			gap = n
 		}
+	}
+	if gap > 16 {
+		gap = 16
 	}
 
 	// Adapt column count to terminal width so cards never crush or clip!
@@ -1208,13 +1344,9 @@ func renderGridBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	return out
 }
 
-func renderSpacer(node *fyrebridge.SubtreeNode) string {
-	size := 1
-	if v, ok := node.Attr("size"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
-			size = n
-		}
-	}
+func renderSpacer(node *fyrebridge.SubtreeNode, ctx *RenderContext) string {
+	sa := NewSafeAttributes(node, ctx)
+	size := sa.Int("size", 1, 0, 64)
 	if size <= 1 {
 		return ""
 	}
@@ -1230,7 +1362,7 @@ func renderDivider(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth in
 	lineStyle := pal.applyFg(lipgloss.NewStyle(), pal.border)
 	lineStyle, _ = resolveNodeStyle(node, lineStyle, ctx)
 
-	label := attrOr(node, "label", attrOr(node, "title", ""))
+	label := SanitizeTerminalText(attrOr(node, "label", attrOr(node, "title", "")), true)
 	if label == "" {
 		return lineStyle.Render(strings.Repeat(ch, maxWidth))
 	}
@@ -1480,7 +1612,7 @@ func renderHeadingBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	style, hints := resolveNodeStyle(node, base, ctx)
 	raw := normalizeInlineWhitespace(node.TextContent())
 	if raw == "" {
-		raw = attrOr(node, "title", attrOr(node, "label", ""))
+		raw = SanitizeTerminalText(attrOr(node, "title", attrOr(node, "label", "")), true)
 	}
 	blockW, _ := computeContainerWidths(style, hints, maxWidth, false)
 	if hints.Width > 0 || hints.HasBorder {
@@ -1496,7 +1628,7 @@ func renderLabelBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 	iconName := attrOr(node, "icon", attrOr(node, "systemName", ""))
 	text := normalizeInlineWhitespace(node.TextContent())
 	if text == "" {
-		text = attrOr(node, "title", attrOr(node, "label", ""))
+		text = SanitizeTerminalText(attrOr(node, "title", attrOr(node, "label", "")), true)
 	}
 
 	base := pal.applyFg(lipgloss.NewStyle(), pal.fg)
@@ -1569,7 +1701,7 @@ func renderTextBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	hasInlineChildren := hasRichInlineChildren(node)
 	if ctxKey := attrOr(node, "context", ""); ctxKey != "" {
 		if val, ok := ctx.LifecycleContext[ctxKey]; ok && val != "" {
-			raw = val
+			raw = SanitizeTerminalText(val, true)
 		} else {
 			raw = normalizeInlineWhitespace(node.TextContent())
 		}
@@ -1688,7 +1820,7 @@ func renderInlineSpanBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext) ren
 	style, _ := resolveNodeStyle(node, base, ctx)
 	if ctxKey := attrOr(node, "context", ""); ctxKey != "" {
 		if val, ok := ctx.LifecycleContext[ctxKey]; ok && val != "" {
-			return renderedBlock{text: style.Render(val)}
+			return renderedBlock{text: style.Render(SanitizeTerminalText(val, true))}
 		}
 	}
 	if hasRichInlineChildren(node) {
@@ -1731,9 +1863,9 @@ func renderBadge(node *fyrebridge.SubtreeNode, ctx *RenderContext) string {
 		base = pal.applyBg(pal.applyFg(base, fg), bg)
 	}
 	style, _ := resolveNodeStyle(node, base, ctx)
-	label := strings.TrimSpace(node.TextContent())
+	label := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if label == "" {
-		label = attrOr(node, "label", "")
+		label = SanitizeTerminalText(attrOr(node, "label", ""), true)
 	}
 	return style.Render(label)
 }
@@ -1747,11 +1879,11 @@ func renderInlineCode(node *fyrebridge.SubtreeNode, ctx *RenderContext) string {
 		base = pal.applyBg(pal.applyFg(base, pal.codeFg), pal.codeBg)
 	}
 	style, _ := resolveNodeStyle(node, base, ctx)
-	return style.Render(strings.TrimSpace(node.TextContent()))
+	return style.Render(SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true))
 }
 
 func renderCode(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
-	raw := strings.Trim(node.TextContent(), "\n")
+	raw := SanitizeTerminalText(strings.Trim(node.TextContent(), "\n"), false)
 	if !isTruthyExplicit(node, "block") && !strings.Contains(raw, "\n") {
 		return renderInlineCode(node, ctx)
 	}
@@ -1765,7 +1897,7 @@ func renderCode(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) 
 
 func renderMarkdown(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) string {
 	pal := ctx.palette
-	raw := node.TextContent()
+	raw := SanitizeTerminalText(node.TextContent(), false)
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
 	out := make([]string, 0, len(lines))
 
@@ -1954,9 +2086,9 @@ func renderButtonBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	disabled := isARIADisabled(node)
 	variant := strings.ToLower(attrOr(node, "variant", "secondary"))
 
-	label := strings.TrimSpace(node.TextContent())
+	label := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if label == "" {
-		label = attrOr(node, "label", "Button")
+		label = SanitizeTerminalText(attrOr(node, "label", "Button"), true)
 	}
 
 	prefix := "  "
@@ -2035,8 +2167,8 @@ func renderTextInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
 	disabled := isARIADisabled(node)
-	label := attrOr(node, "label", "")
-	placeholder := attrOr(node, "placeholder", "Type here...")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
+	placeholder := SanitizeTerminalText(attrOr(node, "placeholder", "Type here..."), true)
 	isPassword := isTruthyExplicit(node, "password") || strings.EqualFold(attrOr(node, "type", ""), "password")
 
 	val := ""
@@ -2045,6 +2177,7 @@ func renderTextInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	} else if v, ok := node.Attr("value"); ok {
 		val = v
 	}
+	val = SanitizeTerminalText(val, true)
 
 	displayVal := val
 	if isPassword && len(val) > 0 {
@@ -2138,8 +2271,8 @@ func renderTextAreaBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 	focused := isFocused(node, ctx)
 	disabled := isARIADisabled(node)
 	sa := NewSafeAttributes(node, ctx)
-	label := attrOr(node, "label", "")
-	placeholder := attrOr(node, "placeholder", "Enter text...")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
+	placeholder := SanitizeTerminalText(attrOr(node, "placeholder", "Enter text..."), true)
 
 	val := ""
 	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateText {
@@ -2149,6 +2282,7 @@ func renderTextAreaBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 	} else if txt := strings.TrimSpace(node.TextContent()); txt != "" {
 		val = txt
 	}
+	val = SanitizeTerminalText(val, false)
 
 	rows := sa.Int("rows", 4, 2, 24)
 	areaW := minInt(maxWidth, sa.Int("width", minInt(maxWidth, 56), 14, maxInt(14, maxWidth)))
@@ -2254,7 +2388,7 @@ func renderSearchBarBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
 	disabled := isARIADisabled(node)
-	placeholder := attrOr(node, "placeholder", "Search...")
+	placeholder := SanitizeTerminalText(attrOr(node, "placeholder", "Search..."), true)
 
 	val := ""
 	if node.ControlState != nil && node.ControlState.Kind == fyrebridge.ControlStateText {
@@ -2262,6 +2396,7 @@ func renderSearchBarBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 	} else if v, ok := node.Attr("value"); ok {
 		val = v
 	}
+	val = SanitizeTerminalText(val, true)
 
 	icon := ResolveSystemIcon("magnifyingglass", pal.unicode)
 	iconRendered := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.info).Render(icon)
@@ -2342,9 +2477,9 @@ func renderToggleBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 		checked = isTruthyAttr(v)
 	}
 
-	label := strings.TrimSpace(node.TextContent())
+	label := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if label == "" {
-		label = attrOr(node, "label", node.Tag)
+		label = SanitizeTerminalText(attrOr(node, "label", node.Tag), true)
 	}
 
 	var glyph string
@@ -2445,7 +2580,7 @@ func renderRadioGroupBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 	}
 
 	var parts []renderedBlock
-	if lbl := attrOr(node, "label", ""); lbl != "" {
+	if lbl := SanitizeTerminalText(attrOr(node, "label", ""), true); lbl != "" {
 		parts = append(parts, renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fgMuted).Render(lbl)})
 	}
 	for _, ch := range node.Children {
@@ -2511,9 +2646,9 @@ func renderRadioItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxW
 		}
 	}
 
-	label := strings.TrimSpace(node.TextContent())
+	label := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if label == "" {
-		label = attrOr(node, "label", attrOr(node, "value", "Option"))
+		label = SanitizeTerminalText(attrOr(node, "label", attrOr(node, "value", "Option")), true)
 	}
 	txtStyle := pal.applyFg(lipgloss.NewStyle().Bold(selected || focused), pal.fg)
 	if focused {
@@ -2546,7 +2681,7 @@ func renderSliderBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	}
 	ratio = clampFloat(ratio, 0, 1)
 
-	label := attrOr(node, "label", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
 	readout := fmt.Sprintf(" %.0f/%.0f", val, maxV)
 	hint := ""
 	if focused {
@@ -2599,8 +2734,8 @@ func renderStepperBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWid
 	disabled := isARIADisabled(node)
 	val, _, _ := extractNumericRange(node)
 
-	label := attrOr(node, "label", "")
-	unit := attrOr(node, "unit", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
+	unit := SanitizeTerminalText(attrOr(node, "unit", ""), true)
 	cursor := "  "
 	if focused {
 		if pal.unicode {
@@ -2680,8 +2815,8 @@ func renderNumberInputBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, ma
 	disabled := isARIADisabled(node)
 	val, _, _ := extractNumericRange(node)
 
-	label := attrOr(node, "label", "")
-	unit := attrOr(node, "unit", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
+	unit := SanitizeTerminalText(attrOr(node, "unit", ""), true)
 	cursor := "  "
 	if focused {
 		if pal.unicode {
@@ -2763,7 +2898,7 @@ func renderSelectBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 	pal := ctx.palette
 	focused := isFocused(node, ctx)
 	disabled := isARIADisabled(node)
-	label := attrOr(node, "label", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
 
 	opts := elementChildrenByTag(node, "Option")
 	selectedVal := ""
@@ -2773,12 +2908,12 @@ func renderSelectBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 		selectedVal = attrOr(node, "value", attrOr(node, "selected", ""))
 	}
 
-	display := attrOr(node, "placeholder", "Select...")
+	display := SanitizeTerminalText(attrOr(node, "placeholder", "Select..."), true)
 	for i, opt := range opts {
 		ov := attrOr(opt, "value", strings.TrimSpace(opt.TextContent()))
-		ol := strings.TrimSpace(opt.TextContent())
+		ol := SanitizeTerminalText(strings.TrimSpace(opt.TextContent()), true)
 		if ol == "" {
-			ol = attrOr(opt, "label", ov)
+			ol = SanitizeTerminalText(attrOr(opt, "label", ov), true)
 		}
 		if selectedVal != "" && ov == selectedVal {
 			display = ol
@@ -2841,9 +2976,9 @@ func renderSelectBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 
 func renderOptionBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
-	label := strings.TrimSpace(node.TextContent())
+	label := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if label == "" {
-		label = attrOr(node, "label", attrOr(node, "value", "Option"))
+		label = SanitizeTerminalText(attrOr(node, "label", attrOr(node, "value", "Option")), true)
 	}
 	return renderedBlock{text: pal.applyFg(lipgloss.NewStyle().MaxWidth(maxWidth), pal.fg).Render("• " + label)}
 }
@@ -2880,7 +3015,7 @@ func renderTabsBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	headerBlocks := make([]renderedBlock, 0, len(tabs))
 	for i, tab := range tabs {
 		registerFocusable(tab, ctx)
-		lbl := attrOr(tab, "label", attrOr(tab, "title", fmt.Sprintf("Tab %d", i+1)))
+		lbl := SanitizeTerminalText(attrOr(tab, "label", attrOr(tab, "title", fmt.Sprintf("Tab %d", i+1))), true)
 		isAct := i == activeIdx
 		isFoc := isFocused(tab, ctx)
 		disabled := isARIADisabled(tab)
@@ -2950,9 +3085,9 @@ func renderLinkBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 		}
 	}
 
-	label := strings.TrimSpace(node.TextContent())
+	label := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if label == "" {
-		label = attrOr(node, "href", "Link")
+		label = SanitizeTerminalText(attrOr(node, "href", "Link"), true)
 	}
 	arrow := "↗ "
 	if !pal.unicode {
@@ -2997,8 +3132,13 @@ func renderListBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	if idx, ok := ctx.SelectedRows[node.ID]; ok && idx >= 0 && idx < len(items) {
 		selectedIdx = idx
 	} else if selectedVal != "" {
+		// Bounded scan for selectedVal when selection index is not already cached.
 		for i, item := range items {
-			if attrOr(item, "value", strings.TrimSpace(item.TextContent())) == selectedVal {
+			if attrOr(item, "value", "") == selectedVal {
+				selectedIdx = i
+				break
+			}
+			if i < 256 && strings.TrimSpace(item.TextContent()) == selectedVal {
 				selectedIdx = i
 				break
 			}
@@ -3010,8 +3150,29 @@ func renderListBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	style, hints := resolveNodeStyle(node, base, ctx)
 	blockW, innerW := computeContainerWidths(style, hints, maxWidth, true)
 
-	rows := make([]renderedBlock, 0, len(items))
-	for i, item := range items {
+	windowSize := viewportRowWindowSize(ctx)
+	anchor := 0
+	if selectedIdx >= 0 {
+		anchor = selectedIdx
+	} else if ctx != nil {
+		if ctx.Store != nil && node.ID != 0 {
+			if pos, ok := ctx.Store.ScrollPosition(node.ID); ok && pos.Y > 0 {
+				anchor = int(math.Round(pos.Y))
+			}
+		}
+		if anchor == 0 && ctx.ScrollOffset > 0 {
+			anchor = ctx.ScrollOffset
+		}
+	}
+	start, end := computeRowWindow(len(items), anchor, windowSize)
+
+	rows := make([]renderedBlock, 0, (end-start)+2)
+	if start > 0 {
+		note := fmt.Sprintf("… %d items above", start)
+		rows = append(rows, renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render(note)})
+	}
+	for i := start; i < end; i++ {
+		item := items[i]
 		isSel := i == selectedIdx
 		if !isSel && selectedIdx < 0 {
 			if selAttr, ok := item.Attr("selected"); ok && isTruthyAttr(selAttr) {
@@ -3019,6 +3180,10 @@ func renderListBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 			}
 		}
 		rows = append(rows, renderListItemBlock(item, ctx, innerW, isSel, i))
+	}
+	if end < len(items) {
+		note := fmt.Sprintf("… %d items below", len(items)-end)
+		rows = append(rows, renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render(note)})
 	}
 	content := joinVerticalBlocks(lipgloss.Left, 0, rows)
 	return wrapStyleBlock(style.Width(blockW), content)
@@ -3030,12 +3195,12 @@ func renderListItemBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 	focused := isFocused(node, ctx)
 	disabled := isARIADisabled(node)
 
-	primary := strings.TrimSpace(node.TextContent())
+	primary := SanitizeTerminalText(strings.TrimSpace(node.TextContent()), true)
 	if primary == "" {
-		primary = attrOr(node, "title", attrOr(node, "label", "Item"))
+		primary = SanitizeTerminalText(attrOr(node, "title", attrOr(node, "label", "Item")), true)
 	}
-	subtitle := attrOr(node, "subtitle", "")
-	meta := attrOr(node, "meta", attrOr(node, "badge", ""))
+	subtitle := SanitizeTerminalText(attrOr(node, "subtitle", ""), true)
+	meta := SanitizeTerminalText(attrOr(node, "meta", attrOr(node, "badge", "")), true)
 
 	marker := "  "
 	if focused || selected {
@@ -3094,36 +3259,64 @@ func renderTableBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 	var headers []string
 	if hAttr := attrOr(node, "headers", ""); hAttr != "" {
 		for _, h := range strings.Split(hAttr, ",") {
-			headers = append(headers, strings.TrimSpace(h))
+			headers = append(headers, SanitizeTerminalText(strings.TrimSpace(h), true))
 		}
 	}
 
-	var dataRows [][]string
+	var dataRowNodes []*fyrebridge.SubtreeNode
 	for _, ch := range node.Children {
-		if ch == nil || ch.Kind != fyrebridge.NodeKindElement {
+		if ch == nil || ch.Kind != fyrebridge.NodeKindElement || ch.Tag != "Row" {
 			continue
 		}
-		if ch.Tag == "Row" {
-			cells := make([]string, 0, len(ch.Children))
+		if isTruthyExplicit(ch, "header") && len(headers) == 0 {
 			for _, cell := range ch.Children {
 				if cell != nil && cell.Kind == fyrebridge.NodeKindElement && (cell.Tag == "Cell" || cell.Tag == "Header" || cell.Tag == "Text") {
-					cells = append(cells, strings.TrimSpace(cell.TextContent()))
+					headers = append(headers, SanitizeTerminalText(strings.TrimSpace(cell.TextContent()), true))
 				}
 			}
-			if len(cells) == 0 {
-				continue
-			}
-			if isTruthyExplicit(ch, "header") && len(headers) == 0 {
-				headers = cells
-			} else {
-				dataRows = append(dataRows, cells)
-			}
+			continue
 		}
+		dataRowNodes = append(dataRowNodes, ch)
 	}
 
 	selectedRow := -1
 	if focused {
 		selectedRow = ctx.SelectedRows[node.ID]
+	}
+
+	windowSize := viewportRowWindowSize(ctx)
+	anchor := 0
+	if selectedRow >= 0 {
+		anchor = selectedRow
+	} else if idx, ok := ctx.SelectedRows[node.ID]; ok && idx > 0 {
+		anchor = idx
+	} else if ctx != nil {
+		if ctx.Store != nil && node.ID != 0 {
+			if pos, ok := ctx.Store.ScrollPosition(node.ID); ok && pos.Y > 0 {
+				anchor = int(math.Round(pos.Y))
+			}
+		}
+		if anchor == 0 && ctx.ScrollOffset > 0 {
+			anchor = ctx.ScrollOffset
+		}
+	}
+	startRow, endRow := computeRowWindow(len(dataRowNodes), anchor, windowSize)
+
+	dataRows := make([][]string, 0, endRow-startRow)
+	rowDataIndices := make([]int, 0, endRow-startRow)
+	for i := startRow; i < endRow; i++ {
+		ch := dataRowNodes[i]
+		cells := make([]string, 0, len(ch.Children))
+		for _, cell := range ch.Children {
+			if cell != nil && cell.Kind == fyrebridge.NodeKindElement && (cell.Tag == "Cell" || cell.Tag == "Header" || cell.Tag == "Text") {
+				cells = append(cells, SanitizeTerminalText(strings.TrimSpace(cell.TextContent()), true))
+			}
+		}
+		if len(cells) == 0 {
+			continue
+		}
+		dataRows = append(dataRows, cells)
+		rowDataIndices = append(rowDataIndices, i)
 	}
 
 	borderStyle := pal.applyFg(lipgloss.NewStyle(), pal.border)
@@ -3141,13 +3334,17 @@ func renderTableBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 			if row == table.HeaderRow {
 				return pal.applyFg(s.Bold(true), pal.accent)
 			}
-			if row == selectedRow {
+			origRow := row
+			if row >= 0 && row < len(rowDataIndices) {
+				origRow = rowDataIndices[row]
+			}
+			if selectedRow >= 0 && origRow == selectedRow {
 				if pal.mono {
 					return s.Reverse(true).Bold(true)
 				}
 				return pal.applyBg(pal.applyFg(s.Bold(true), pal.fg), pal.selectBg)
 			}
-			if row%2 == 1 {
+			if origRow%2 == 1 {
 				return pal.applyFg(s, pal.fgMuted)
 			}
 			return pal.applyFg(s, pal.fg)
@@ -3185,7 +3382,7 @@ func renderTableBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 						X: 0, Y: dataStartY + i, W: tw, H: 1,
 						NodeID:   node.ID,
 						Kind:     "table",
-						RowIndex: i,
+						RowIndex: rowDataIndices[i],
 					})
 				}
 			} else {
@@ -3227,12 +3424,18 @@ func renderTableBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth
 							X: 0, Y: y0, W: tw, H: y1 - y0,
 							NodeID:   node.ID,
 							Kind:     "table",
-							RowIndex: i,
+							RowIndex: rowDataIndices[i],
 						})
 					}
 				}
 			}
 		}
+	}
+	if startRow > 0 || endRow < len(dataRowNodes) {
+		footer := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render(
+			fmt.Sprintf("Showing rows %d–%d of %d", startRow+1, endRow, len(dataRowNodes)),
+		)
+		rendered = rendered + "\n" + footer
 	}
 	return renderedBlock{text: rendered, hits: hits}
 }
@@ -3259,7 +3462,7 @@ func renderProgress(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 	}
 	ratio = clampFloat(ratio, 0, 1)
 
-	label := attrOr(node, "label", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
 	barW := maxWidth
 	if label != "" {
 		barW = maxWidth - lipgloss.Width(label) - 2
@@ -3303,7 +3506,7 @@ func renderLineGauge(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	}
 	ratio = clampFloat(ratio, 0, 1)
 
-	label := attrOr(node, "label", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
 	pctText := fmt.Sprintf(" %3.0f%%", ratio*100)
 	trackW := maxWidth - lipgloss.Width(pctText)
 	if label != "" {
@@ -3398,7 +3601,7 @@ func renderSparkline(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth 
 	sparkStyle, _ = resolveNodeStyle(node, sparkStyle, ctx)
 	spark := sparkStyle.Render(sb.String())
 
-	label := attrOr(node, "label", "")
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
 	stats := pal.applyFg(lipgloss.NewStyle().Faint(true), pal.fgMuted).Render(fmt.Sprintf(" min %.0f · max %.0f · last %.0f", minV, maxV, nums[len(nums)-1]))
 	if label != "" {
 		lbl := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(label + ": ")
@@ -3492,7 +3695,7 @@ func renderBarChart(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth i
 				c = parsed
 			}
 		}
-		lbl := fmt.Sprintf("%-*s", maxLabel, truncatePlain(e.label, maxLabel))
+		lbl := fmt.Sprintf("%-*s", maxLabel, truncatePlain(SanitizeTerminalText(e.label, true), maxLabel))
 		lblRendered := pal.applyFg(lipgloss.NewStyle(), pal.fgMuted).Render(lbl)
 		barRendered := pal.applyFg(lipgloss.NewStyle(), c).Render(barStr)
 		valRendered := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(fmt.Sprintf(" %g", e.val))
@@ -3523,7 +3726,7 @@ func renderSpinner(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth in
 
 	base := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent)
 	style, _ := resolveNodeStyle(node, base, ctx)
-	label := attrOr(node, "label", strings.TrimSpace(node.TextContent()))
+	label := SanitizeTerminalText(attrOr(node, "label", strings.TrimSpace(node.TextContent())), true)
 	if label != "" {
 		return lipgloss.NewStyle().MaxWidth(maxWidth).Render(style.Render(frame) + " " + pal.applyFg(lipgloss.NewStyle(), pal.fg).Render(label))
 	}
@@ -3578,7 +3781,7 @@ func renderPhaseAnimator(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 
 	pills := make([]string, 0, len(phases))
 	for i, ph := range phases {
-		label := strings.TrimSpace(ph)
+		label := SanitizeTerminalText(strings.TrimSpace(ph), true)
 		s := lipgloss.NewStyle().Padding(0, 1)
 		if i == idx {
 			if pal.mono {
@@ -3596,7 +3799,7 @@ func renderPhaseAnimator(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWi
 		sep = " -> "
 	}
 	chain := strings.Join(pills, sep)
-	lbl := attrOr(node, "label", "")
+	lbl := SanitizeTerminalText(attrOr(node, "label", ""), true)
 	if lbl != "" {
 		lblRendered := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.fg).Render(lbl + ": ")
 		if lipgloss.Width(lblRendered)+lipgloss.Width(chain) <= maxWidth {
@@ -3622,9 +3825,9 @@ func renderAnimatedCounter(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 	} else if ctx.Transitions != nil && (isTruthyExplicit(node, "animated") || isTruthyExplicit(node, "transition")) {
 		display = ctx.Transitions.StepKey(transitionKeyForNode(node), target, ctx.Tick, ctx.Profile.ReducedMotion)
 	}
-	prefix := attrOr(node, "prefix", "")
-	suffix := attrOr(node, "suffix", "")
-	label := attrOr(node, "label", "")
+	prefix := SanitizeTerminalText(attrOr(node, "prefix", ""), true)
+	suffix := SanitizeTerminalText(attrOr(node, "suffix", ""), true)
+	label := SanitizeTerminalText(attrOr(node, "label", ""), true)
 
 	valStr := prefix + formatWithCommas(math.Abs(display), 0) + suffix
 	if display < 0 {
@@ -3642,7 +3845,7 @@ func renderAnimatedCounter(node *fyrebridge.SubtreeNode, ctx *RenderContext, max
 
 func renderFallbackElementBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidth int) renderedBlock {
 	pal := ctx.palette
-	header := renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Bold(true), pal.warning).Render(fmt.Sprintf("⚠ Fault-Isolated <%s>", node.Tag))}
+	header := renderedBlock{text: pal.applyFg(lipgloss.NewStyle().Bold(true), pal.warning).Render(fmt.Sprintf("⚠ Fault-Isolated <%s>", SanitizeTerminalText(node.Tag, true)))}
 	innerW := maxInt(12, maxWidth-4)
 	children := renderVerticalChildrenBlock(node.Children, ctx, innerW, 0, lipgloss.Left)
 	body := header
@@ -3745,7 +3948,7 @@ func renderModalOverlayBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, m
 		useSpacer = maxHeight >= 11
 	}
 
-	title := attrOr(node, "title", "Modal")
+	title := SanitizeTerminalText(attrOr(node, "title", "Modal"), true)
 	innerW := maxInt(8, modalW-2-padH*2)
 	titlePrefix := "◆ "
 	if !pal.unicode {
@@ -3806,7 +4009,7 @@ func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, s
 	}
 	innerW := maxInt(8, dlgW-2-padH*2)
 
-	title := req.Title
+	title := SanitizeTerminalText(req.Title, true)
 	if title == "" {
 		title = strings.ToUpper(req.Kind.String())
 	}
@@ -3821,6 +4024,7 @@ func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, s
 	var inputBlock renderedBlock
 	inputH := 0
 	if req.Kind == fyrebridge.DialogPrompt {
+		promptVal = SanitizeTerminalText(promptVal, true)
 		cursor := "█"
 		if !pal.unicode {
 			cursor = "_"
@@ -3941,7 +4145,7 @@ func renderDialogOverlayBlock(req *fyrebridge.DialogRequest, promptVal string, s
 		actionsBlock = joinHorizontalBlocksWithGap([]renderedBlock{okBlock, cancelBlock}, gap, lipgloss.Top)
 	}
 
-	msg := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fgMuted).Render(req.Message)
+	msg := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fgMuted).Render(SanitizeTerminalText(req.Message, false))
 	if maxHeight > 0 {
 		spacerCount := 0
 		if useSpacers {
@@ -4005,8 +4209,8 @@ func renderFilePickerOverlayBlock(fp *TUIFilePicker, pal themePalette, maxWidth,
 	}
 	innerW := maxInt(10, boxW-2-padH*2)
 
-	title := fp.Title()
-	curDir := fp.CurrentDir()
+	title := SanitizeTerminalText(fp.Title(), true)
+	curDir := SanitizeTerminalText(fp.CurrentDir(), true)
 	entries := fp.Entries()
 	cursor := fp.Cursor()
 
@@ -4083,7 +4287,7 @@ func renderFilePickerOverlayBlock(fp *TUIFilePicker, pal themePalette, maxWidth,
 			if ent.IsDir {
 				suffix = "/"
 			}
-			line := truncatePlain(marker+ent.Name+suffix, innerW)
+			line := truncatePlain(marker+SanitizeTerminalText(ent.Name, true)+suffix, innerW)
 			st := pal.applyFg(lipgloss.NewStyle().Width(innerW), pal.fg)
 			if i == cursor {
 				if pal.mono {
@@ -4215,7 +4419,7 @@ func compositeCenteredBlock(base string, overlay renderedBlock, width, height in
 func clampRenderedText(rendered string) string {
 	plain := strings.TrimSpace(ansi.Strip(rendered))
 	if len(plain) > 256 {
-		return plain[:256]
+		return truncateUTF8Bytes(plain, 256)
 	}
 	return plain
 }
@@ -4750,11 +4954,12 @@ func isTruthyExplicit(n *fyrebridge.SubtreeNode, key string) bool {
 }
 
 func normalizeInlineWhitespace(raw string) string {
-	fields := strings.Fields(raw)
+	fields := strings.Fields(SanitizeTerminalText(raw, true))
 	return strings.Join(fields, " ")
 }
 
 func collapseSpacesKeepEdges(raw string) string {
+	raw = SanitizeTerminalText(raw, true)
 	if raw == "" {
 		return ""
 	}
@@ -4814,6 +5019,9 @@ func parseFloatList(raw string) []float64 {
 }
 
 func truncatePlain(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	plain := ansi.Strip(s)
 	runes := []rune(plain)
 	if len(runes) <= maxLen {

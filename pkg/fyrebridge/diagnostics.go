@@ -9,23 +9,28 @@ import (
 	"sync"
 )
 
-// Unified Fyre Client Diagnostic Taxonomy (`FYRE-*`).
+// Unified Fyre Client Diagnostic Taxonomy (`FYRE-*`, client-spec v1.2.0 §11.1).
 const (
-	DiagTagUnknown         = "FYRE-TAG-001"
-	DiagTagCasing          = "FYRE-TAG-002"
-	DiagTagReserved        = "FYRE-TAG-003"
-	DiagModUnknown         = "FYRE-MOD-001"
-	DiagModInvalidArg      = "FYRE-MOD-002"
-	DiagModContextMismatch = "FYRE-MOD-003"
-	DiagModLimitExceeded   = "FYRE-MOD-004"
-	DiagAttrSanitized      = "FYRE-ATTR-001"
-	DiagViewPanic          = "FYRE-VIEW-001"
-	DiagEventInvalidJSON   = "FYRE-EVT-001"
-	DiagEventDropped       = "FYRE-EVT-002"
-	DiagNavInvalid         = "FYRE-NAV-003"
-	DiagBridgeSeqGap       = "FYRE-BRIDGE-001"
-	DiagConsole            = "FYRE-CONSOLE-001"
-	DiagDevTools           = "FYRE-DEVTOOLS-001"
+	DiagTagUnknown          = "FYRE-TAG-001"
+	DiagTagCasing           = "FYRE-TAG-002"
+	DiagTagMissingSlot      = "FYRE-TAG-003"
+	DiagTagReserved         = "FYRE-TAG-004"
+	DiagModUnknown          = "FYRE-MOD-001"
+	DiagModInvalidArg       = "FYRE-MOD-002"
+	DiagModContextMismatch  = "FYRE-MOD-003"
+	DiagModLimitExceeded    = "FYRE-MOD-004"
+	DiagModDisallowedSyntax = "FYRE-MOD-004"
+	DiagAttrSanitized       = "FYRE-ATTR-001"
+	DiagViewPanic           = "FYRE-VIEW-001"
+	DiagEventInvalidJSON    = "FYRE-EVT-001"
+	DiagEventDropped        = "FYRE-EVT-002"
+	DiagNavInvalid          = "FYRE-NAV-003"
+	DiagBridgeSeqGap        = "FYRE-BRIDGE-001"
+	DiagConsole             = "FYRE-CONSOLE-001"
+	DiagDevTools            = "FYRE-DEVTOOLS-001"
+	DiagFontLoad            = "FYRE-FONT-001"
+	DiagFontFormat          = "FYRE-FONT-002"
+	DiagLifecycle           = "FYRE-LIFECYCLE-001"
 )
 
 // DefaultDiagnosticDedupeCapacity is the bounded ring capacity of the

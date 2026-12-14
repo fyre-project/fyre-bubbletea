@@ -101,6 +101,9 @@ const (
 	ControlStateBool
 	ControlStateNumber
 	ControlStateSelection
+	ControlStateDate
+	ControlStateMultiDate
+	ControlStateColor
 )
 
 // String returns the canonical name of k.
@@ -116,21 +119,33 @@ func (k ControlStateKind) String() string {
 		return "number"
 	case ControlStateSelection:
 		return "selection"
+	case ControlStateDate:
+		return "date"
+	case ControlStateMultiDate:
+		return "multi_date"
+	case ControlStateColor:
+		return "color"
 	default:
 		return "unknown"
 	}
 }
 
 // ControlState holds live synchronized state for interactive Bubble Tea controls.
+// SelectionStart and SelectionEnd use UTF-16 code unit offsets per client-spec v1.2.0.
 type ControlState struct {
-	Kind      ControlStateKind
-	Text      string
-	Bool      bool
-	Number    float64
-	Min       *float64
-	Max       *float64
-	Step      *float64
-	Selection []string
+	Kind           ControlStateKind
+	Text           string
+	SelectionStart *int32
+	SelectionEnd   *int32
+	Bool           bool
+	Number         float64
+	Min            *float64
+	Max            *float64
+	Step           *float64
+	Selection      []string
+	Date           string
+	Dates          []string
+	Color          string
 }
 
 // TextControlState constructs a text ControlState.
@@ -164,19 +179,35 @@ func SelectionControlState(values ...string) ControlState {
 // Clone returns a deep copy of cs.
 func (cs ControlState) Clone() ControlState {
 	out := ControlState{
-		Kind:   cs.Kind,
-		Text:   cs.Text,
-		Bool:   cs.Bool,
-		Number: cs.Number,
-		Min:    cloneFloatPtr(cs.Min),
-		Max:    cloneFloatPtr(cs.Max),
-		Step:   cloneFloatPtr(cs.Step),
+		Kind:           cs.Kind,
+		Text:           cs.Text,
+		SelectionStart: cloneInt32Ptr(cs.SelectionStart),
+		SelectionEnd:   cloneInt32Ptr(cs.SelectionEnd),
+		Bool:           cs.Bool,
+		Number:         cs.Number,
+		Min:            cloneFloatPtr(cs.Min),
+		Max:            cloneFloatPtr(cs.Max),
+		Step:           cloneFloatPtr(cs.Step),
+		Date:           cs.Date,
+		Color:          cs.Color,
 	}
 	if cs.Selection != nil {
 		out.Selection = make([]string, len(cs.Selection))
 		copy(out.Selection, cs.Selection)
 	}
+	if cs.Dates != nil {
+		out.Dates = make([]string, len(cs.Dates))
+		copy(out.Dates, cs.Dates)
+	}
 	return out
+}
+
+func cloneInt32Ptr(p *int32) *int32 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func cloneFloatPtr(p *float64) *float64 {
@@ -415,9 +446,12 @@ type SetTextOp struct {
 func (SetTextOp) renderOp() {}
 
 // SetControlStateOp updates the synchronized ControlState of NodeID.
+// AcknowledgedEditRevision carries the host-acknowledged client edit revision
+// (0 indicates an authoritative server override that supersedes local drafts).
 type SetControlStateOp struct {
-	NodeID NodeID
-	State  ControlState
+	NodeID                   NodeID
+	State                    ControlState
+	AcknowledgedEditRevision uint64
 }
 
 func (SetControlStateOp) renderOp() {}
@@ -566,9 +600,12 @@ type ActivateEvent struct {
 func (ActivateEvent) inputEvent() {}
 
 // EditControlEvent signals a live value edit on a form control node.
+// EditRevision is a monotonically increasing per-control revision echoed back
+// by the host in SetControlStateOp.AcknowledgedEditRevision.
 type EditControlEvent struct {
-	NodeID NodeID
-	State  ControlState
+	NodeID       NodeID
+	State        ControlState
+	EditRevision uint64
 }
 
 func (EditControlEvent) inputEvent() {}
@@ -589,15 +626,17 @@ type FocusChangedEvent struct {
 
 func (FocusChangedEvent) inputEvent() {}
 
-// KeyPressEvent delivers a terminal key press with modifier flags.
+// KeyPressEvent delivers a terminal key press/release with modifier flags.
 type KeyPressEvent struct {
 	NodeID NodeID
 	Key    string
 	Code   string
+	IsDown bool
 	Alt    bool
 	Ctrl   bool
 	Shift  bool
 	Meta   bool
+	Repeat bool
 }
 
 func (KeyPressEvent) inputEvent() {}
@@ -617,6 +656,7 @@ const (
 	IMEPhaseStart IMEPhase = iota
 	IMEPhaseUpdate
 	IMEPhaseEnd
+	IMEPhaseCancel
 )
 
 // String returns the canonical wire name for p.
@@ -628,6 +668,8 @@ func (p IMEPhase) String() string {
 		return "update"
 	case IMEPhaseEnd:
 		return "end"
+	case IMEPhaseCancel:
+		return "cancel"
 	default:
 		return "unknown"
 	}
@@ -641,18 +683,6 @@ type IMEEvent struct {
 }
 
 func (IMEEvent) inputEvent() {}
-
-// AttributeMutationEvent reports a two-way `$binding` attribute mutation from
-// a native control back to the host.
-type AttributeMutationEvent struct {
-	NodeID    NodeID
-	Name      string
-	Value     *string
-	EventName string
-	Detail    string
-}
-
-func (AttributeMutationEvent) inputEvent() {}
 
 // DialogKind identifies the kind of modal dialog requested by the host.
 type DialogKind uint8
@@ -815,7 +845,9 @@ type ConnectionState struct {
 // for this connection state, or ("", false) when connected.
 func (c ConnectionState) LifecycleTemplateKind() (LifecycleTemplateKind, bool) {
 	switch c.Kind {
-	case ConnectionLaunch, ConnectionConnecting:
+	case ConnectionLaunch:
+		return LifecycleLaunch, true
+	case ConnectionConnecting:
 		return LifecycleConnecting, true
 	case ConnectionDisconnected:
 		return LifecycleDisconnected, true
@@ -827,6 +859,48 @@ func (c ConnectionState) LifecycleTemplateKind() (LifecycleTemplateKind, bool) {
 	default:
 		return "", false
 	}
+}
+
+// FontStyle classifies a CSS/VML @font-face style (crane-mock v0.3.0).
+type FontStyle uint8
+
+const (
+	FontStyleNormal  FontStyle = 0
+	FontStyleItalic  FontStyle = 1
+	FontStyleOblique FontStyle = 2
+)
+
+// FontDisplay classifies a CSS/VML @font-face font-display policy (crane-mock v0.3.0).
+type FontDisplay uint8
+
+const (
+	FontDisplayAuto     FontDisplay = 0
+	FontDisplayBlock    FontDisplay = 1
+	FontDisplaySwap     FontDisplay = 2
+	FontDisplayFallback FontDisplay = 3
+	FontDisplayOptional FontDisplay = 4
+)
+
+// FontFacePayload carries a CRANE_EVENT_FONT_FACE (kind=7) font declaration
+// and optional raw binary font data (NOT UTF-8 validated).
+type FontFacePayload struct {
+	NodeID    NodeID
+	Family    string
+	Weight    uint16
+	Style     FontStyle
+	Display   FontDisplay
+	SrcURL    *string
+	FontBytes []byte
+}
+
+// CSSEnv carries physical TRBL safe-area insets and keyboard height in logical
+// units (`crane_mock_host_set_css_env` wire v0.3.0).
+type CSSEnv struct {
+	SafeAreaTop    float64
+	SafeAreaRight  float64
+	SafeAreaBottom float64
+	SafeAreaLeft   float64
+	KeyboardHeight float64
 }
 
 // MARK: - Dialect Manifest, DevTools, Preferences, Reachability & Console (crane-mock v0.2.0)
@@ -965,6 +1039,7 @@ const (
 type LifecycleTemplateKind string
 
 const (
+	LifecycleLaunch       LifecycleTemplateKind = "launch"
 	LifecycleConnecting   LifecycleTemplateKind = "connecting"
 	LifecycleDisconnected LifecycleTemplateKind = "disconnected"
 	LifecycleError        LifecycleTemplateKind = "error"
@@ -974,6 +1049,8 @@ const (
 // ParseLifecycleTemplateKind parses a wire name into a LifecycleTemplateKind.
 func ParseLifecycleTemplateKind(raw string) (LifecycleTemplateKind, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(LifecycleLaunch):
+		return LifecycleLaunch, true
 	case string(LifecycleConnecting):
 		return LifecycleConnecting, true
 	case string(LifecycleDisconnected):
@@ -1062,20 +1139,27 @@ func (t *LifecycleTemplate) Clone() *LifecycleTemplate {
 // DefaultMaxLifecycleCacheBytesPerOrigin caps persisted per-origin lifecycle template storage (128 KiB).
 const DefaultMaxLifecycleCacheBytesPerOrigin = 128 * 1024
 
+// DefaultMaxLifecycleOrigins bounds the number of origins retained in both
+// Tier 1 (live) and Tier 2 (persisted) LRU caches per client-spec v1.2.0 §9.2.
+const DefaultMaxLifecycleOrigins = 32
+
 const defaultLocalOrigin = "fyre://local"
 
 // LifecycleTemplateStore implements the VML §5 4-tier lifecycle template cascade:
 //
-//  1. Live `<head>` (in-memory per origin)
-//  2. Persisted `<head>` (per-origin memory/disk cache, bounded per origin)
+//  1. Live `<head>` (in-memory per canonical origin, 32-origin LRU)
+//  2. Persisted `<head>` (per-origin memory/disk cache, 32-origin LRU, 128 KiB/origin)
 //  3. App-Bundled templates
 //  4. Built-in Bubble Tea defaults
 type LifecycleTemplateStore struct {
 	mu                sync.RWMutex
 	cacheDir          string
 	maxBytesPerOrigin int
+	maxOrigins        int
 	live              map[string]map[LifecycleTemplateKind]*LifecycleTemplate
+	liveLRU           []string
 	persisted         map[string]map[LifecycleTemplateKind]*LifecycleTemplate
+	persistedLRU      []string
 	diskLoaded        map[string]bool
 	bundled           map[LifecycleTemplateKind]*LifecycleTemplate
 	builtIn           map[LifecycleTemplateKind]*LifecycleTemplate
@@ -1083,11 +1167,13 @@ type LifecycleTemplateStore struct {
 
 // NewLifecycleTemplateStore creates a LifecycleTemplateStore pre-populated with
 // Tier 4 built-in Bubble Tea defaults. If cacheDir is non-empty, Tier 2 templates
-// are also persisted to disk per origin up to DefaultMaxLifecycleCacheBytesPerOrigin.
+// are also persisted to disk per origin up to DefaultMaxLifecycleCacheBytesPerOrigin
+// with a bounded 32-origin LRU eviction policy.
 func NewLifecycleTemplateStore(cacheDir string) *LifecycleTemplateStore {
 	s := &LifecycleTemplateStore{
 		cacheDir:          cacheDir,
 		maxBytesPerOrigin: DefaultMaxLifecycleCacheBytesPerOrigin,
+		maxOrigins:        DefaultMaxLifecycleOrigins,
 		live:              make(map[string]map[LifecycleTemplateKind]*LifecycleTemplate),
 		persisted:         make(map[string]map[LifecycleTemplateKind]*LifecycleTemplate),
 		diskLoaded:        make(map[string]bool),
@@ -1095,6 +1181,69 @@ func NewLifecycleTemplateStore(cacheDir string) *LifecycleTemplateStore {
 		builtIn:           defaultBuiltInLifecycleTemplates(),
 	}
 	return s
+}
+
+func touchOriginLRU(order []string, origin string) []string {
+	for i, existing := range order {
+		if existing == origin {
+			copy(order[i:], order[i+1:])
+			order[len(order)-1] = origin
+			return order
+		}
+	}
+	return append(order, origin)
+}
+
+func removeOriginLRU(order []string, origin string) []string {
+	for i, existing := range order {
+		if existing == origin {
+			copy(order[i:], order[i+1:])
+			return order[:len(order)-1]
+		}
+	}
+	return order
+}
+
+func (s *LifecycleTemplateStore) touchLiveLocked(origin string) {
+	s.liveLRU = touchOriginLRU(s.liveLRU, origin)
+	for len(s.liveLRU) > s.maxOrigins {
+		evict := s.liveLRU[0]
+		s.liveLRU = s.liveLRU[1:]
+		delete(s.live, evict)
+	}
+}
+
+func (s *LifecycleTemplateStore) touchPersistedLocked(origin string) {
+	s.persistedLRU = touchOriginLRU(s.persistedLRU, origin)
+	for len(s.persistedLRU) > s.maxOrigins {
+		evict := s.persistedLRU[0]
+		s.persistedLRU = s.persistedLRU[1:]
+		delete(s.persisted, evict)
+		delete(s.diskLoaded, evict)
+		if s.cacheDir != "" {
+			_ = os.Remove(s.diskCachePath(evict))
+		}
+	}
+}
+
+// LiveOriginCount returns the number of canonical origins cached in Tier 1.
+func (s *LifecycleTemplateStore) LiveOriginCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.live)
+}
+
+// PersistedOriginCount returns the number of canonical origins cached in Tier 2.
+func (s *LifecycleTemplateStore) PersistedOriginCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.persisted)
 }
 
 // CacheDir returns the configured Tier 2 per-origin disk cache directory (empty if in-memory only).
@@ -1165,6 +1314,8 @@ func (s *LifecycleTemplateStore) IngestHead(originURL string, head HeadMetadata)
 		persistedCopy.Tier = LifecycleTierPersisted
 		persistedMap[kind] = persistedCopy
 	}
+	s.touchLiveLocked(origin)
+	s.touchPersistedLocked(origin)
 
 	if s.cacheDir != "" {
 		s.persistOriginToDiskLocked(origin, persistedMap)
@@ -1188,6 +1339,7 @@ func (s *LifecycleTemplateStore) SetLive(originURL string, tmpl *LifecycleTempla
 	cp := tmpl.Clone()
 	cp.Tier = LifecycleTierLive
 	liveMap[cp.Kind] = cp
+	s.touchLiveLocked(origin)
 }
 
 // SetPersisted registers a Tier 2 persisted `<head>` template for originURL.
@@ -1208,6 +1360,7 @@ func (s *LifecycleTemplateStore) SetPersisted(originURL string, tmpl *LifecycleT
 	cp := tmpl.Clone()
 	cp.Tier = LifecycleTierPersisted
 	persistedMap[cp.Kind] = cp
+	s.touchPersistedLocked(origin)
 
 	if s.cacheDir != "" {
 		s.persistOriginToDiskLocked(origin, persistedMap)
@@ -1265,9 +1418,12 @@ func (s *LifecycleTemplateStore) ClearLive(originURL string) {
 	defer s.mu.Unlock()
 	if strings.TrimSpace(originURL) == "" {
 		s.live = make(map[string]map[LifecycleTemplateKind]*LifecycleTemplate)
+		s.liveLRU = nil
 		return
 	}
-	delete(s.live, OriginKey(originURL))
+	origin := OriginKey(originURL)
+	delete(s.live, origin)
+	s.liveLRU = removeOriginLRU(s.liveLRU, origin)
 }
 
 // ClearPersisted clears Tier 2 persisted templates (in memory and on disk).
@@ -1276,6 +1432,7 @@ func (s *LifecycleTemplateStore) ClearPersisted(originURL string) {
 	defer s.mu.Unlock()
 	if strings.TrimSpace(originURL) == "" {
 		s.persisted = make(map[string]map[LifecycleTemplateKind]*LifecycleTemplate)
+		s.persistedLRU = nil
 		s.diskLoaded = make(map[string]bool)
 		if s.cacheDir != "" {
 			if entries, err := os.ReadDir(s.cacheDir); err == nil {
@@ -1290,6 +1447,7 @@ func (s *LifecycleTemplateStore) ClearPersisted(originURL string) {
 	}
 	origin := OriginKey(originURL)
 	delete(s.persisted, origin)
+	s.persistedLRU = removeOriginLRU(s.persistedLRU, origin)
 	delete(s.diskLoaded, origin)
 	if s.cacheDir != "" {
 		_ = os.Remove(s.diskCachePath(origin))
@@ -1306,6 +1464,7 @@ func (s *LifecycleTemplateStore) Resolve(kind LifecycleTemplateKind, originURL s
 
 	if liveMap, ok := s.live[origin]; ok {
 		if tmpl, ok := liveMap[kind]; ok && tmpl != nil {
+			s.touchLiveLocked(origin)
 			return tmpl.Clone()
 		}
 	}
@@ -1313,6 +1472,7 @@ func (s *LifecycleTemplateStore) Resolve(kind LifecycleTemplateKind, originURL s
 	s.ensureDiskLoadedLocked(origin)
 	if persistedMap, ok := s.persisted[origin]; ok {
 		if tmpl, ok := persistedMap[kind]; ok && tmpl != nil {
+			s.touchPersistedLocked(origin)
 			return tmpl.Clone()
 		}
 	}
@@ -1370,6 +1530,7 @@ func (s *LifecycleTemplateStore) persistOriginToDiskLocked(origin string, templa
 	var sb strings.Builder
 	sb.WriteString("<vml><head>")
 	ordered := []LifecycleTemplateKind{
+		LifecycleLaunch,
 		LifecycleConnecting,
 		LifecycleDisconnected,
 		LifecycleError,
@@ -1460,6 +1621,12 @@ func defaultBuiltInLifecycleTemplates() map[LifecycleTemplateKind]*LifecycleTemp
 		}
 	}
 	return map[LifecycleTemplateKind]*LifecycleTemplate{
+		LifecycleLaunch: makeDefault(
+			LifecycleLaunch,
+			LifecyclePresentationReplace,
+			"Starting...",
+			"Preparing Fyre Bubble Tea session.",
+		),
 		LifecycleConnecting: makeDefault(
 			LifecycleConnecting,
 			LifecyclePresentationOverlay,

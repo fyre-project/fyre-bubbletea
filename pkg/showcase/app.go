@@ -10,8 +10,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
-	"dev.fyre.bubbletea/pkg/fyrebubbletea"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebubbletea"
 )
 
 type focusPane uint8
@@ -668,7 +668,7 @@ func (m *AppModel) copyInspectorSource() tea.Cmd {
 	if err != nil {
 		return nil
 	}
-	if _, err := m.Controller.Engine.InvokeCapability("clipboard", "write", string(payload)); err != nil {
+	if _, err := m.Controller.Engine.InvokeCapability(fyrebubbletea.ClipboardCapabilityID, "write", string(payload)); err != nil {
 		return nil
 	}
 	cmd := tea.SetClipboard(src)
@@ -759,7 +759,7 @@ func (m *AppModel) View() tea.View {
 	v.MouseMode = tea.MouseModeAllMotion
 	v.KeyboardEnhancements.ReportEventTypes = true
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.routes) {
-		v.WindowTitle = "Fyre Bubble Tea — " + m.routes[m.selectedIdx].Title
+		v.WindowTitle = fyrebubbletea.SanitizeTerminalText("Fyre Bubble Tea — "+m.routes[m.selectedIdx].Title, true)
 	}
 	return v
 }

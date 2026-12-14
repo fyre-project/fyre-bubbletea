@@ -7,10 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // Modifier safety & cache bounds.
@@ -306,7 +307,7 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		})
 	}
 
-	// Enforce 32 KB inline style cap (`FYRE-MOD-004`).
+	// Enforce 32 KB inline style cap (`FYRE-MOD-004`) with UTF-8 rune-boundary safety.
 	totalBytes := 0
 	cappedRaw := make([]string, 0, len(stmts))
 	sizeExceeded := false
@@ -315,7 +316,15 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 			sizeExceeded = true
 			rem := MaxInlineStyleBytes - totalBytes
 			if rem > 0 {
-				cappedRaw = append(cappedRaw, raw[:rem])
+				if rem > len(raw) {
+					rem = len(raw)
+				}
+				for rem > 0 && !utf8.RuneStart(raw[rem]) {
+					rem--
+				}
+				if rem > 0 {
+					cappedRaw = append(cappedRaw, raw[:rem])
+				}
 			}
 			break
 		}
@@ -353,6 +362,12 @@ func ApplyModifiersWithOptions(base lipgloss.Style, stmts []string, opts StyleAp
 		name, args, ok := parseModifierCall(trimmed)
 		if !ok {
 			addDiag(fyrebridge.DiagModInvalidArg, fmt.Sprintf("malformed style modifier statement %q", trimmed))
+			continue
+		}
+
+		// Strictly reject legacy $-prefixed two-way binding syntax per client-spec v1.2.0 §6.3 (`FYRE-MOD-004`).
+		if hasDisallowedBindingSyntax(args) {
+			addDiag(fyrebridge.DiagModDisallowedSyntax, fmt.Sprintf("modifier %q uses forbidden $-prefixed binding syntax; use one-way attr(...) + CustomEvent", name))
 			continue
 		}
 
@@ -807,11 +822,34 @@ func isEmptyLipglossStyle(s lipgloss.Style) bool {
 
 func isLayoutContainerTag(tag string) bool {
 	switch tag {
-	case "VStack", "Column", "HStack", "Row", "Box", "Card", "Panel", "Block", "Section", "Grid", "ZStack", "Overlay", "Center", "ScrollView", "Viewport", "body":
+	case "VStack", "LazyVStack", "Group", "Column", "HStack", "Row", "Box", "Card", "Panel", "Block", "Section", "Grid", "ZStack", "Overlay", "Center", "ScrollView", "Viewport", "body":
 		return true
 	default:
 		return false
 	}
+}
+
+func hasDisallowedBindingSyntax(args []string) bool {
+	for _, raw := range args {
+		a := strings.TrimSpace(raw)
+		if a == "" {
+			continue
+		}
+		// Ignore quoted string literals (e.g. "$100.00").
+		if (a[0] == '"' && a[len(a)-1] == '"') || (a[0] == '\'' && a[len(a)-1] == '\'') {
+			continue
+		}
+		if idx := strings.IndexByte(a, ':'); idx > 0 {
+			rhs := strings.TrimSpace(a[idx+1:])
+			if strings.HasPrefix(rhs, "$") && len(rhs) > 1 {
+				return true
+			}
+		}
+		if strings.HasPrefix(a, "$") && len(a) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func parseModifierCall(stmt string) (name string, args []string, ok bool) {
@@ -1060,7 +1098,7 @@ func SupportedElements() []string {
 		"Button", "TextInput", "TextField", "Input", "TextArea", "SearchBar", "SearchInput",
 		"Checkbox", "Toggle", "Switch", "RadioGroup", "RadioItem", "Radio",
 		"Slider", "Stepper", "NumberInput", "Select", "Option", "Tabs", "Tab", "Link",
-		"List", "ListItem", "Table", "Cell", "Header",
+		"List", "LazyVStack", "Group", "ListItem", "Table", "Cell", "Header",
 		"Progress", "Gauge", "LineGauge", "Sparkline", "BarChart", "Bar",
 		"Canvas", "CanvasLine", "CanvasRect", "CanvasCircle", "CanvasWave", "CanvasOrbit",
 		"Spinner", "PhaseAnimator", "AnimatedCounter",

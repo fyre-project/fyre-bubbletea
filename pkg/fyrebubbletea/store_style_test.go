@@ -3,12 +3,13 @@ package fyrebubbletea
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 func TestStoreAppliesAllRenderOps(t *testing.T) {
@@ -142,6 +143,8 @@ func TestStoreConcurrentSafety(t *testing.T) {
 		},
 	})
 
+	var seq atomic.Uint64
+	seq.Store(1)
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(2)
@@ -149,6 +152,7 @@ func TestStoreConcurrentSafety(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
 				store.ApplyCommit(fyrebridge.RenderCommit{
+					Revision: seq.Add(1),
 					Ops: []fyrebridge.RenderOp{
 						fyrebridge.SetTextOp{NodeID: 2, Text: "updated"},
 					},
@@ -158,7 +162,7 @@ func TestStoreConcurrentSafety(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				_ = store.Body()
+				_ = store.BodySnapshot()
 				_ = store.NodeCount()
 				_ = store.Diagnostics()
 			}

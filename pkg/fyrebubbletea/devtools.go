@@ -1,8 +1,14 @@
+//go:build fyre_devtools
+
 package fyrebubbletea
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -13,10 +19,13 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
-// MARK: - TUI NodeHighlightOverlay
+// ErrDevToolsDisabled is returned in default Release builds (without `-tags fyre_devtools`).
+var ErrDevToolsDisabled = errors.New("fyre_devtools: DevTools server is disabled in release builds")
+
+// MARK: - TUI NodeHighlightOverlay (build-tag gated behind `fyre_devtools`)
 
 // RenderHighlightOverlay draws a live inspector highlight frame & coordinate/tag
 // badge for nodeID directly over renderedFrame using its GeometrySnapshot Rect.
@@ -56,9 +65,9 @@ func RenderHighlightOverlay(
 	tagLabel := fmt.Sprintf("node#%d", nodeID)
 	if store != nil {
 		if n := store.Node(nodeID); n != nil {
-			tagLabel = "<" + n.Tag + ">"
+			tagLabel = "<" + SanitizeTerminalText(n.Tag, true) + ">"
 			if domID, hasID := n.Attr("id"); hasID && domID != "" {
-				tagLabel += "#" + domID
+				tagLabel += "#" + SanitizeTerminalText(domID, true)
 			}
 		}
 	}
@@ -93,8 +102,6 @@ func RenderHighlightOverlay(
 		h = maxInt(1, frameH-y)
 	}
 
-	// Place badge immediately above the highlighted box (or below if y == 0)
-	// so it never overlaps the highlighted widget's interior cells.
 	badgeY := y - 1
 	if badgeY < 0 {
 		badgeY = minInt(maxInt(0, frameH-1), y+h)
@@ -104,9 +111,6 @@ func RenderHighlightOverlay(
 		badgeX = maxInt(0, frameW-badgeW)
 	}
 
-	// Draw ONLY the 1-cell border perimeter (┌─┐│└─┘ or ASCII +-+|+-+) as thin
-	// edge strips so every single interior cell of the highlighted widget stays
-	// 100% preserved and visible!
 	border := pal.normalBorder()
 	edgeStyle := lipgloss.NewStyle().Bold(true)
 	if !pal.mono {
@@ -171,18 +175,21 @@ func RenderHighlightOverlay(
 	return comp.Render()
 }
 
-// MARK: - Local HTTP / JSON-RPC / MCP DevToolsServer
+// MARK: - Loopback-Only, Bearer-Authenticated HTTP / JSON-RPC / MCP DevToolsServer
 
-// DevToolsServer exposes a local HTTP + JSON-RPC 2.0 (+ MCP-compatible) DevTools
-// endpoint backed by `crane-mock` `start_devtools`/`stop_devtools`.
+// DevToolsServer exposes a loopback-only, 256-bit Bearer-authenticated HTTP +
+// JSON-RPC 2.0 (+ MCP-compatible) DevTools endpoint compiled ONLY when built
+// with `-tags fyre_devtools`.
 type DevToolsServer struct {
-	mu       sync.RWMutex
-	engine   *Engine
-	opts     fyrebridge.DevToolsOptions
-	info     fyrebridge.DevToolsInfo
-	server   *http.Server
-	listener net.Listener
-	running  bool
+	mu        sync.RWMutex
+	engine    *Engine
+	opts      fyrebridge.DevToolsOptions
+	info      fyrebridge.DevToolsInfo
+	authToken string
+	boundHost string
+	server    *http.Server
+	listener  net.Listener
+	running   bool
 }
 
 // NewDevToolsServer constructs a DevToolsServer attached to engine.
@@ -190,9 +197,28 @@ func NewDevToolsServer(engine *Engine) *DevToolsServer {
 	return &DevToolsServer{engine: engine}
 }
 
-// Start launches the local HTTP/JSON-RPC server and registers its endpoints with
-// the host via `crane_mock_host_start_devtools`. Passing Port: 0 binds an
-// ephemeral port on localhost (127.0.0.1).
+func normalizeLoopbackHost(raw string) (string, bool) {
+	h := strings.TrimSpace(raw)
+	if h == "" || strings.EqualFold(h, "localhost") || h == "127.0.0.1" {
+		return "127.0.0.1", true
+	}
+	if h == "::1" || h == "[::1]" {
+		return "::1", true
+	}
+	return "", false
+}
+
+func generateBearerToken() (string, error) {
+	var raw [32]byte // 256 bits of cryptographic entropy
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// Start launches the loopback-only HTTP/JSON-RPC server with a fresh 256-bit
+// random Bearer token and strict Origin + Host validation. Non-loopback bind
+// addresses (e.g. 0.0.0.0, ::, LAN IPs) are rejected with FYRE-DEVTOOLS-001.
 func (s *DevToolsServer) Start(opts fyrebridge.DevToolsOptions) (fyrebridge.DevToolsInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -200,12 +226,24 @@ func (s *DevToolsServer) Start(opts fyrebridge.DevToolsOptions) (fyrebridge.DevT
 	if s.running {
 		return s.info, nil
 	}
-	if strings.TrimSpace(opts.Host) == "" {
-		opts.Host = "127.0.0.1"
+
+	loopbackHost, ok := normalizeLoopbackHost(opts.Host)
+	if !ok {
+		return fyrebridge.DevToolsInfo{}, fmt.Errorf(
+			"%s: refusing non-loopback DevTools bind host %q (only 127.0.0.1 or ::1 permitted)",
+			fyrebridge.DiagDevTools,
+			opts.Host,
+		)
 	}
+	opts.Host = loopbackHost
 	opts.Enabled = true
 
-	addr := fmt.Sprintf("%s:%d", opts.Host, opts.Port)
+	token, err := generateBearerToken()
+	if err != nil {
+		return fyrebridge.DevToolsInfo{}, fmt.Errorf("%s: failed to generate auth token: %w", fyrebridge.DiagDevTools, err)
+	}
+
+	addr := net.JoinHostPort(loopbackHost, fmt.Sprintf("%d", opts.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fyrebridge.DevToolsInfo{}, fmt.Errorf("%s: failed to bind devtools server on %s: %w", fyrebridge.DiagDevTools, addr, err)
@@ -225,31 +263,32 @@ func (s *DevToolsServer) Start(opts fyrebridge.DevToolsOptions) (fyrebridge.DevT
 		}
 		hostInfo = info
 	} else {
+		hostPort := net.JoinHostPort(loopbackHost, fmt.Sprintf("%d", actualPort))
 		hostInfo = fyrebridge.DevToolsInfo{
 			Active:       true,
-			InspectorURL: fmt.Sprintf("ws://%s:%d/devtools/page/1", opts.Host, actualPort),
-			FrontendURL:  fmt.Sprintf("http://%s:%d/", opts.Host, actualPort),
+			InspectorURL: fmt.Sprintf("ws://%s/devtools/page/1", hostPort),
+			FrontendURL:  fmt.Sprintf("http://%s/", hostPort),
 			Port:         actualPort,
 		}
 		if opts.EnableMCP {
-			hostInfo.MCPURL = fmt.Sprintf("http://%s:%d/mcp", opts.Host, opts.MCPPort)
+			hostInfo.MCPURL = fmt.Sprintf("http://%s/mcp", hostPort)
 		}
 	}
 
-	// Ensure FrontendURL & MCPURL reflect the live bound HTTP address.
+	hostPort := net.JoinHostPort(loopbackHost, fmt.Sprintf("%d", actualPort))
 	hostInfo.Active = true
 	hostInfo.Port = actualPort
-	hostInfo.FrontendURL = fmt.Sprintf("http://%s:%d/", opts.Host, actualPort)
+	hostInfo.FrontendURL = fmt.Sprintf("http://%s/", hostPort)
 	if opts.EnableMCP {
-		hostInfo.MCPURL = fmt.Sprintf("http://%s:%d/mcp", opts.Host, actualPort)
+		hostInfo.MCPURL = fmt.Sprintf("http://%s/mcp", hostPort)
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.handleInfo)
-	mux.HandleFunc("/json", s.handleInfo)
-	mux.HandleFunc("/devtools/info", s.handleInfo)
-	mux.HandleFunc("/rpc", s.handleRPC)
-	mux.HandleFunc("/mcp", s.handleRPC)
+	mux.HandleFunc("/", s.withSecurityGuards(s.handleInfo))
+	mux.HandleFunc("/json", s.withSecurityGuards(s.handleInfo))
+	mux.HandleFunc("/devtools/info", s.withSecurityGuards(s.handleInfo))
+	mux.HandleFunc("/rpc", s.withSecurityGuards(s.handleRPC))
+	mux.HandleFunc("/mcp", s.withSecurityGuards(s.handleRPC))
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -258,6 +297,8 @@ func (s *DevToolsServer) Start(opts fyrebridge.DevToolsOptions) (fyrebridge.DevT
 
 	s.opts = opts
 	s.info = hostInfo
+	s.authToken = token
+	s.boundHost = loopbackHost
 	s.listener = ln
 	s.server = srv
 	s.running = true
@@ -267,6 +308,78 @@ func (s *DevToolsServer) Start(opts fyrebridge.DevToolsOptions) (fyrebridge.DevT
 	}()
 
 	return hostInfo, nil
+}
+
+// Token returns the active 256-bit Bearer authentication token required in
+// `Authorization: Bearer <token>` headers for all DevTools HTTP/RPC requests.
+func (s *DevToolsServer) Token() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.authToken
+}
+
+func (s *DevToolsServer) withSecurityGuards(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// 1. Reject cross-origin requests (and any browser Origin header) with 403 Forbidden.
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !s.isSameLoopbackOrigin(origin) {
+				http.Error(w, "forbidden: cross-origin devtools request rejected", http.StatusForbidden)
+				return
+			}
+		}
+
+		// 2. DNS rebinding protection: validate Host header resolves to loopback.
+		if !isLoopbackHostHeader(r.Host) {
+			http.Error(w, "forbidden: non-loopback Host header rejected", http.StatusForbidden)
+			return
+		}
+
+		// 3. Require 256-bit random Bearer token verified in constant time.
+		s.mu.RLock()
+		expected := s.authToken
+		s.mu.RUnlock()
+
+		authHdr := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if expected == "" || !strings.HasPrefix(authHdr, prefix) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="fyre-devtools"`)
+			http.Error(w, "unauthorized: Bearer token required", http.StatusUnauthorized)
+			return
+		}
+		provided := authHdr[len(prefix):]
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="fyre-devtools"`)
+			http.Error(w, "unauthorized: invalid Bearer token", http.StatusUnauthorized)
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+func (s *DevToolsServer) isSameLoopbackOrigin(origin string) bool {
+	s.mu.RLock()
+	port := s.info.Port
+	boundHost := s.boundHost
+	s.mu.RUnlock()
+	if port == 0 {
+		return false
+	}
+	expected := fmt.Sprintf("http://%s", net.JoinHostPort(boundHost, fmt.Sprintf("%d", port)))
+	return origin == expected
+}
+
+func isLoopbackHostHeader(hostHdr string) bool {
+	h := strings.TrimSpace(hostHdr)
+	if h == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(h)
+	if err != nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
 }
 
 // Stop gracefully shuts down the HTTP server and calls `crane_mock_host_stop_devtools`.
@@ -281,6 +394,7 @@ func (s *DevToolsServer) Stop() {
 	s.server = nil
 	s.listener = nil
 	s.running = false
+	s.authToken = ""
 	s.info.Active = false
 	eng := s.engine
 	s.mu.Unlock()
@@ -507,6 +621,7 @@ func (s *DevToolsServer) dispatchRPC(method string, rawParams json.RawMessage) (
 				{"name": "fyre.getDiagnostics", "description": "Inspect structured FYRE-* diagnostics"},
 				{"name": "fyre.highlightNode", "description": "Toggle TUI NodeHighlightOverlay on a NodeID"},
 				{"name": "fyre.invokeCapability", "description": "Invoke a registered TUI capability"},
+				{"name": "fyre.invokeFunction", "description": "Invoke a registered native element function"},
 			},
 		}, nil
 

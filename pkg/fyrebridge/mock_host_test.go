@@ -464,9 +464,8 @@ func TestMockHostLinkDialectMismatchAndDynamicStyleRecompile(t *testing.T) {
 				<link rel="stylesheet" type="application/bubbletea+vss" href="/bt.vss"/>
 				<link rel="stylesheet" type="text/vss" href="/generic.vss"/>
 				<link rel="stylesheet" type="text/swiftui+vss" href="/ios.vss"/>
-				<style id="dynStyle">Box { Initial(); }</style>
 			</head>
-			<body><Box id="box"/></body>
+			<body><style id="dynStyle"> </style><Box id="box"/></body>
 		</vml>
 	`
 
@@ -479,7 +478,7 @@ func TestMockHostLinkDialectMismatchAndDynamicStyleRecompile(t *testing.T) {
 	}
 
 	snap := host.NodeSnapshot(tabID)
-	want := []string{"FromLegacyBT()", "FromGeneric()", "Initial()"}
+	want := []string{"FromLegacyBT()", "FromGeneric()"}
 	if got := snap.FindByAttrID("box").ResolvedStyles; !reflect.DeepEqual(got, want) {
 		t.Errorf("initial link+style resolved = %v, want %v", got, want)
 	}

@@ -3,7 +3,7 @@
 // native Bubble Tea v2 TUI shell.
 package showcase
 
-import "dev.fyre.bubbletea/pkg/fyrebridge"
+import "github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 
 // ShowcaseRoute describes one of the 16 interactive showcase screens.
 type ShowcaseRoute struct {
@@ -54,10 +54,10 @@ func Routes() []ShowcaseRoute {
 		},
 		{
 			Path:        "/forms",
-			Title:       "Two-Way Form Controls",
+			Title:       "Reactive Form Controls",
 			ShortTitle:  "Forms",
 			Category:    "UI",
-			Description: "Live TextInput, Password, Checkbox, Stepper & Slider with EditControlEvent.",
+			Description: "Unidirectional TextInput, Password, Checkbox, Stepper & Slider via EditControlEvent.",
 		},
 		{
 			Path:        "/layout",

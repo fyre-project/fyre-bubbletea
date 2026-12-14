@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"sync"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // MaxRestorableStateBytes bounds RestorableSessionState JSON serialization to 64 KiB.

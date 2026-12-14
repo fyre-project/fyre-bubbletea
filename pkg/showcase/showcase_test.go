@@ -17,8 +17,8 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
-	"dev.fyre.bubbletea/pkg/fyrebubbletea"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebubbletea"
 )
 
 func newTestController(t *testing.T, route string) *ShowcaseController {
@@ -137,7 +137,7 @@ func TestVSSTogglesAndMediaReactivity(t *testing.T) {
 	}
 }
 
-func TestFormsTwoWayEditingAndReset(t *testing.T) {
+func TestFormsReactiveEditingAndReset(t *testing.T) {
 	ctrl := newTestController(t, "/forms")
 
 	// Focus #form-name and type characters via Engine.EditFocusedText!
@@ -962,10 +962,10 @@ func TestAuditFixesControlsCopyHapticsFilePickerTextAreaShortModalIndicatorsAndN
 	model = updated.(*AppModel)
 
 	// 3. BellHaptics visual flash indicator + real BEL output, plus OSCNotifications output!
-	if _, err := ctrl.Engine.InvokeCapability("haptics", "impact", `{"style":"heavy"}`); err != nil {
+	if _, err := ctrl.Engine.InvokeCapability(fyrebubbletea.HapticsCapabilityID, "trigger", `{"style":"heavy"}`); err != nil {
 		t.Fatalf("haptics invoke: %v", err)
 	}
-	if _, err := ctrl.Engine.InvokeCapability("notifications", "notify", `{"title":"Fyre","body":"Ready"}`); err != nil {
+	if _, err := ctrl.Engine.InvokeCapability(fyrebubbletea.NotificationsCapabilityID, "post", `{"title":"Fyre","body":"Ready"}`); err != nil {
 		t.Fatalf("notifications invoke: %v", err)
 	}
 	hapticFrame := model.RenderHeadless(120, 36, true)

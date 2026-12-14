@@ -7,7 +7,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 // Braille dot bitmasks for a 2x4 sub-pixel cell (Unicode U+2800..U+28FF).
@@ -28,12 +28,23 @@ type canvasBuffer struct {
 	colors     []color.Color
 }
 
+const (
+	maxCanvasCols = 256
+	maxCanvasRows = 128
+)
+
 func newCanvasBuffer(cols, rows int, mode string, xMin, xMax, yMin, yMax float64) *canvasBuffer {
 	if cols < 4 {
 		cols = 4
 	}
+	if cols > maxCanvasCols {
+		cols = maxCanvasCols
+	}
 	if rows < 2 {
 		rows = 2
+	}
+	if rows > maxCanvasRows {
+		rows = maxCanvasRows
 	}
 	subX, subY := 1, 1
 	switch mode {
@@ -90,6 +101,18 @@ func (cb *canvasBuffer) setPixel(px, py int, c color.Color) {
 }
 
 func (cb *canvasBuffer) drawLinePx(x0, y0, x1, y1 int, c color.Color) {
+	// Clip segment to canvas bounds [0, pxW-1] x [0, pxH-1] via Liang-Barsky so
+	// extreme coordinates like x=1e9 never burn CPU in an unbounded Bresenham loop.
+	cx0, cy0, cx1, cy1, visible := clipLineToBounds(
+		float64(x0), float64(y0), float64(x1), float64(y1),
+		0, 0, float64(cb.pxW-1), float64(cb.pxH-1),
+	)
+	if !visible {
+		return
+	}
+	x0, y0 = int(math.Round(cx0)), int(math.Round(cy0))
+	x1, y1 = int(math.Round(cx1)), int(math.Round(cy1))
+
 	dx := x1 - x0
 	if dx < 0 {
 		dx = -dx
@@ -107,7 +130,8 @@ func (cb *canvasBuffer) drawLinePx(x0, y0, x1, y1 int, c color.Color) {
 		sy = 1
 	}
 	err := dx + dy
-	for {
+	maxSteps := (cb.pxW + cb.pxH) * 4 + 16
+	for steps := 0; steps < maxSteps; steps++ {
 		cb.setPixel(x0, y0, c)
 		if x0 == x1 && y0 == y1 {
 			break
@@ -130,6 +154,39 @@ func (cb *canvasBuffer) drawLinePx(x0, y0, x1, y1 int, c color.Color) {
 	}
 }
 
+func clipLineToBounds(x0, y0, x1, y1, minX, minY, maxX, maxY float64) (float64, float64, float64, float64, bool) {
+	dx := x1 - x0
+	dy := y1 - y0
+	t0, t1 := 0.0, 1.0
+	p := [4]float64{-dx, dx, -dy, dy}
+	q := [4]float64{x0 - minX, maxX - x0, y0 - minY, maxY - y0}
+	for i := 0; i < 4; i++ {
+		if p[i] == 0 {
+			if q[i] < 0 {
+				return 0, 0, 0, 0, false
+			}
+		} else {
+			r := q[i] / p[i]
+			if p[i] < 0 {
+				if r > t1 {
+					return 0, 0, 0, 0, false
+				}
+				if r > t0 {
+					t0 = r
+				}
+			} else {
+				if r < t0 {
+					return 0, 0, 0, 0, false
+				}
+				if r < t1 {
+					t1 = r
+				}
+			}
+		}
+	}
+	return x0 + t0*dx, y0 + t0*dy, x0 + t1*dx, y0 + t1*dy, true
+}
+
 func (cb *canvasBuffer) drawRect(x, y, w, h float64, fill bool, c color.Color) {
 	px0, py0 := cb.mapX(x), cb.mapY(y+h)
 	px1, py1 := cb.mapX(x+w), cb.mapY(y)
@@ -139,7 +196,22 @@ func (cb *canvasBuffer) drawRect(x, y, w, h float64, fill bool, c color.Color) {
 	if py0 > py1 {
 		py0, py1 = py1, py0
 	}
+	if px1 < 0 || px0 >= cb.pxW || py1 < 0 || py0 >= cb.pxH {
+		return
+	}
 	if fill {
+		if px0 < 0 {
+			px0 = 0
+		}
+		if px1 >= cb.pxW {
+			px1 = cb.pxW - 1
+		}
+		if py0 < 0 {
+			py0 = 0
+		}
+		if py1 >= cb.pxH {
+			py1 = cb.pxH - 1
+		}
 		for py := py0; py <= py1; py++ {
 			for px := px0; px <= px1; px++ {
 				cb.setPixel(px, py, c)
@@ -158,9 +230,13 @@ func (cb *canvasBuffer) drawCircle(cx, cy, r float64, fill bool, c color.Color) 
 		cb.setPixel(cb.mapX(cx), cb.mapY(cy), c)
 		return
 	}
-	steps := maxInt(36, int(r*4))
-	if steps > 360 {
-		steps = 360
+	steps := 36
+	if r > 9 {
+		if r*4 > 360 {
+			steps = 360
+		} else {
+			steps = int(r * 4)
+		}
 	}
 	if fill {
 		pxMin := cb.mapX(cx - r)
@@ -172,6 +248,21 @@ func (cb *canvasBuffer) drawCircle(cx, cy, r float64, fill bool, c color.Color) 
 		}
 		if pyMin > pyMax {
 			pyMin, pyMax = pyMax, pyMin
+		}
+		if pxMax < 0 || pxMin >= cb.pxW || pyMax < 0 || pyMin >= cb.pxH {
+			return
+		}
+		if pxMin < 0 {
+			pxMin = 0
+		}
+		if pxMax >= cb.pxW {
+			pxMax = cb.pxW - 1
+		}
+		if pyMin < 0 {
+			pyMin = 0
+		}
+		if pyMax >= cb.pxH {
+			pyMax = cb.pxH - 1
 		}
 		for py := pyMin; py <= pyMax; py++ {
 			wy := cb.yMax - (float64(py)/float64(maxInt(1, cb.pxH-1)))*(cb.yMax-cb.yMin)
@@ -400,20 +491,20 @@ func renderCanvasBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 		case "CanvasRect":
 			x := csa.Float("x", xMin+10, -1e6, 1e6)
 			y := csa.Float("y", yMin+10, -1e6, 1e6)
-			w := csa.NonNegativeFloat("width", (xMax-xMin)*0.3)
-			h := csa.NonNegativeFloat("height", (yMax-yMin)*0.3)
+			w := csa.Float("width", (xMax-xMin)*0.3, 0, 1e6)
+			h := csa.Float("height", (yMax-yMin)*0.3, 0, 1e6)
 			fill := isTruthyExplicit(ch, "fill")
 			cb.drawRect(x, y, w, h, fill, c)
 
 		case "CanvasCircle":
 			cx := csa.Float("cx", (xMin+xMax)/2, -1e6, 1e6)
 			cy := csa.Float("cy", (yMin+yMax)/2, -1e6, 1e6)
-			r := csa.NonNegativeFloat("r", math.Min(xMax-xMin, yMax-yMin)*0.35)
+			r := csa.Float("r", math.Min(xMax-xMin, yMax-yMin)*0.35, 0, 1e6)
 			fill := isTruthyExplicit(ch, "fill")
 			cb.drawCircle(cx, cy, r, fill, c)
 
 		case "CanvasWave":
-			amp := csa.NonNegativeFloat("amplitude", (yMax-yMin)*0.35)
+			amp := csa.Float("amplitude", (yMax-yMin)*0.35, 0, 1e6)
 			freq := csa.Float("frequency", 2.0, 0.05, 50)
 			phase := csa.Float("phase", 0, -1e4, 1e4)
 			if !ctx.Profile.ReducedMotion {
@@ -425,8 +516,8 @@ func renderCanvasBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 		case "CanvasOrbit":
 			cx := csa.Float("cx", (xMin+xMax)/2, -1e6, 1e6)
 			cy := csa.Float("cy", (yMin+yMax)/2, -1e6, 1e6)
-			rx := csa.NonNegativeFloat("rx", (xMax-xMin)*0.35)
-			ry := csa.NonNegativeFloat("ry", (yMax-yMin)*0.35)
+			rx := csa.Float("rx", (xMax-xMin)*0.35, 0, 1e6)
+			ry := csa.Float("ry", (yMax-yMin)*0.35, 0, 1e6)
 			speed := csa.Float("speed", 0.2, -20, 20)
 			pts := csa.Int("points", 48, 12, 360)
 			ang := 0.7
@@ -439,7 +530,7 @@ func renderCanvasBlock(node *fyrebridge.SubtreeNode, ctx *RenderContext, maxWidt
 
 	rendered := cb.render(pal)
 	var parts []renderedBlock
-	if title := attrOr(node, "title", ""); title != "" {
+	if title := SanitizeTerminalText(attrOr(node, "title", ""), true); title != "" {
 		titleStyle := pal.applyFg(lipgloss.NewStyle().Bold(true), pal.accent)
 		parts = append(parts, renderedBlock{text: titleStyle.MaxWidth(cols).Render(title)})
 	}

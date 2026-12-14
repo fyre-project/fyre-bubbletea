@@ -13,7 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"dev.fyre.bubbletea/pkg/fyrebridge"
+	"github.com/fyre-project/fyre-bubbletea/pkg/fyrebridge"
 )
 
 type historyLenProvider interface {
@@ -478,6 +478,7 @@ type Engine struct {
 	tabOrder     []fyrebridge.TabID
 	activeTabID  fyrebridge.TabID
 	capabilities map[string]Capability
+	loadedFonts  map[string]fyrebridge.FontFacePayload
 	diagnostics  *fyrebridge.DiagnosticSink
 	unsubs       []func()
 }
@@ -508,12 +509,13 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 		profile:        profile,
 		tabs:           make(map[fyrebridge.TabID]*TabSession),
 		capabilities:   make(map[string]Capability),
+		loadedFonts:    make(map[string]fyrebridge.FontFacePayload),
 		diagnostics:    fyrebridge.NewDiagnosticSink(),
 	}
 	e.Reachability = NewReachabilityMonitor(e, nil)
 	e.DevTools = NewDevToolsServer(e)
 
-	// Register the 4 built-in TUI capabilities.
+	// Register the 4 built-in canonical TUI capabilities (`fyre.*` only).
 	builtins := []Capability{
 		NewOSC52Clipboard(nil),
 		NewBellHaptics(nil),
@@ -528,8 +530,6 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 		for _, capImpl := range builtins {
 			_ = host.RegisterCapabilityID(capImpl.ID())
 		}
-		// Register legacy alias for backwards compatibility with callers invoking "file-picker".
-		_ = host.RegisterCapabilityID(FilePickerLegacyAliasID)
 		host.SetCapabilityHook(e.dispatchCapabilityHook)
 		host.SetNativeFunctionHook(e.dispatchNativeFunctionHook)
 
@@ -544,6 +544,7 @@ func NewEngine(host fyrebridge.Host, profile fyrebridge.ClientProfile) *Engine {
 			host.OnDialogRequest(e.handleDialogRequest),
 			host.OnDialogResponse(e.handleDialogResponse),
 			host.OnConsole(e.handleConsole),
+			host.OnFontFace(e.handleFontFace),
 		)
 	}
 
@@ -686,54 +687,30 @@ func (e *Engine) UnregisterCapability(id string) error {
 	if id == "" {
 		return fyrebridge.ErrInvalidArgument
 	}
-	canon := canonicalCapabilityID(id)
 	e.mu.Lock()
 	delete(e.capabilities, id)
-	delete(e.capabilities, canon)
 	e.mu.Unlock()
 
 	if e.Host != nil {
 		if err := e.Host.UnregisterCapabilityID(id); err != nil {
 			return err
 		}
-		if canon != id {
-			_ = e.Host.UnregisterCapabilityID(canon)
-		}
-		if canon == FilePickerCapabilityID {
-			_ = e.Host.UnregisterCapabilityID(FilePickerLegacyAliasID)
-		}
 	}
 	return e.SyncDialectManifest()
 }
 
-func canonicalCapabilityID(id string) string {
-	switch strings.TrimSpace(id) {
-	case FilePickerLegacyAliasID, "file_picker":
-		return FilePickerCapabilityID
-	default:
-		return strings.TrimSpace(id)
-	}
-}
-
-// Capability returns the registered Capability for id (resolving legacy aliases
-// such as "file-picker" -> "fyre.filePicker").
+// Capability returns the registered Capability for exact canonical id.
 func (e *Engine) Capability(id string) (Capability, bool) {
 	key := strings.TrimSpace(id)
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if c, ok := e.capabilities[key]; ok {
-		return c, true
-	}
-	if canon := canonicalCapabilityID(key); canon != key {
-		c, ok := e.capabilities[canon]
-		return c, ok
-	}
-	return nil, false
+	c, ok := e.capabilities[key]
+	return c, ok
 }
 
-// Clipboard returns the registered OSC52Clipboard capability if present.
+// Clipboard returns the registered OSC52Clipboard capability (`fyre.clipboard`) if present.
 func (e *Engine) Clipboard() *OSC52Clipboard {
-	if c, ok := e.Capability("clipboard"); ok {
+	if c, ok := e.Capability(ClipboardCapabilityID); ok {
 		if clip, ok := c.(*OSC52Clipboard); ok {
 			return clip
 		}
@@ -741,9 +718,9 @@ func (e *Engine) Clipboard() *OSC52Clipboard {
 	return nil
 }
 
-// Haptics returns the registered BellHaptics capability if present.
+// Haptics returns the registered BellHaptics capability (`fyre.haptics`) if present.
 func (e *Engine) Haptics() *BellHaptics {
-	if c, ok := e.Capability("haptics"); ok {
+	if c, ok := e.Capability(HapticsCapabilityID); ok {
 		if h, ok := c.(*BellHaptics); ok {
 			return h
 		}
@@ -751,9 +728,9 @@ func (e *Engine) Haptics() *BellHaptics {
 	return nil
 }
 
-// Notifications returns the registered OSCNotifications capability if present.
+// Notifications returns the registered OSCNotifications capability (`fyre.notifications`) if present.
 func (e *Engine) Notifications() *OSCNotifications {
-	if c, ok := e.Capability("notifications"); ok {
+	if c, ok := e.Capability(NotificationsCapabilityID); ok {
 		if n, ok := c.(*OSCNotifications); ok {
 			return n
 		}
@@ -761,7 +738,7 @@ func (e *Engine) Notifications() *OSCNotifications {
 	return nil
 }
 
-// FilePicker returns the registered TUIFilePicker capability if present.
+// FilePicker returns the registered TUIFilePicker capability (`fyre.filePicker`) if present.
 func (e *Engine) FilePicker() *TUIFilePicker {
 	if c, ok := e.Capability(FilePickerCapabilityID); ok {
 		if fp, ok := c.(*TUIFilePicker); ok {
@@ -769,6 +746,17 @@ func (e *Engine) FilePicker() *TUIFilePicker {
 		}
 	}
 	return nil
+}
+
+// LoadedFonts returns a snapshot of validated @font-face payloads registered on this engine.
+func (e *Engine) LoadedFonts() map[string]fyrebridge.FontFacePayload {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make(map[string]fyrebridge.FontFacePayload, len(e.loadedFonts))
+	for k, v := range e.loadedFonts {
+		out[k] = v
+	}
+	return out
 }
 
 // CapabilityIDs returns all registered capability IDs in sorted order.
@@ -1040,9 +1028,31 @@ func (e *Engine) SetActiveTab(tabID fyrebridge.TabID) {
 	e.mu.Unlock()
 }
 
-// Navigate navigates tabID to rawURL, capturing a frozen back-stack snapshot
-// and resetting scroll offset on transition.
+// SetCSSEnv forwards physical TRBL CSS env() safe-area & keyboard insets to Host.
+func (e *Engine) SetCSSEnv(tabID fyrebridge.TabID, env fyrebridge.CSSEnv) error {
+	if e.Host == nil {
+		return fyrebridge.ErrTabNotFound
+	}
+	return e.Host.SetCSSEnv(tabID, env)
+}
+
+// Navigate validates rawURL against the client-spec v1.2.0 navigation policy,
+// captures a frozen back-stack snapshot, resets scroll offset, and navigates tabID.
 func (e *Engine) Navigate(tabID fyrebridge.TabID, rawURL string) error {
+	var baseURL string
+	if s := e.Session(tabID); s != nil {
+		baseURL = s.CurrentURL()
+	}
+	cleanURL, ok := SanitizeURL(rawURL, baseURL, URLContextNavigation)
+	if !ok {
+		err := fmt.Errorf("%s: navigation URL %q rejected by security policy", fyrebridge.DiagNavInvalid, rawURL)
+		e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
+			Severity: fyrebridge.DiagnosticError,
+			Code:     fyrebridge.DiagNavInvalid,
+			Message:  err.Error(),
+		})
+		return err
+	}
 	if s := e.Session(tabID); s != nil {
 		s.captureFrozenSnapshot()
 		s.SetScrollOffset(0)
@@ -1050,7 +1060,7 @@ func (e *Engine) Navigate(tabID fyrebridge.TabID, rawURL string) error {
 	if e.Host == nil {
 		return fyrebridge.ErrTabNotFound
 	}
-	return e.Host.Navigate(tabID, rawURL)
+	return e.Host.Navigate(tabID, cleanURL)
 }
 
 // GoBack navigates tabID backward one history entry.
@@ -1102,6 +1112,13 @@ func (e *Engine) RequestResync(tabID fyrebridge.TabID) error {
 func (e *Engine) SameDocumentReplace(tabID fyrebridge.TabID, rawURL, title string) error {
 	if e.Host == nil {
 		return fyrebridge.ErrTabNotFound
+	}
+	if strings.TrimSpace(rawURL) != "" {
+		cleanURL, ok := SanitizeURL(rawURL, "", URLContextNavigation)
+		if !ok {
+			return fmt.Errorf("%s: same-document URL %q rejected by security policy", fyrebridge.DiagNavInvalid, rawURL)
+		}
+		rawURL = cleanURL
 	}
 	if p, ok := e.Host.(sameDocReplaceProvider); ok {
 		return p.SameDocumentReplace(tabID, rawURL, title)
@@ -1293,9 +1310,12 @@ func (e *Engine) RestoreSessionState(data []byte) error {
 		}
 		for domID, val := range rt.FormValues {
 			if n := sess.Store.FindByAttrID(domID); n != nil {
+				st := fyrebridge.TextControlState(val)
+				rev := sess.Store.RecordLocalEdit(n.ID, st)
 				_ = e.DispatchInput(sess.ID, fyrebridge.EditControlEvent{
-					NodeID: n.ID,
-					State:  fyrebridge.TextControlState(val),
+					NodeID:       n.ID,
+					State:        st,
+					EditRevision: rev,
 				})
 			}
 		}
@@ -1421,45 +1441,6 @@ func (e *Engine) DispatchInput(tabID fyrebridge.TabID, event fyrebridge.InputEve
 	return e.Host.DispatchInput(tabID, event)
 }
 
-// BindAttribute performs an optimistic local Store attribute mutation for a
-// two-way `$binding` attribute and dispatches AttributeMutationEvent to Host.
-func (e *Engine) BindAttribute(
-	tabID fyrebridge.TabID,
-	nodeID fyrebridge.NodeID,
-	attrName string,
-	value *string,
-	eventName string,
-	detailJSON string,
-) error {
-	s := e.Session(tabID)
-	if s == nil {
-		return fyrebridge.ErrTabNotFound
-	}
-	if detailJSON != "" && !json.Valid([]byte(detailJSON)) {
-		err := fmt.Errorf("%s: AttributeMutationEvent %q has invalid JSON detail", fyrebridge.DiagEventInvalidJSON, attrName)
-		e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
-			Severity: fyrebridge.DiagnosticError,
-			Code:     fyrebridge.DiagEventInvalidJSON,
-			Message:  err.Error(),
-			NodeID:   nodeID,
-		})
-		return err
-	}
-	// Optimistic local store update for zero-latency TUI reactivity.
-	s.Store.OptimisticSetAttribute(nodeID, attrName, value)
-
-	if eventName == "" {
-		eventName = "change"
-	}
-	return e.DispatchInput(tabID, fyrebridge.AttributeMutationEvent{
-		NodeID:    nodeID,
-		Name:      attrName,
-		Value:     value,
-		EventName: eventName,
-		Detail:    detailJSON,
-	})
-}
-
 // SetHover updates the hovered NodeID on tabID and dispatches HoverEvent leave/enter
 // transitions to the Host so VSS `:hover` rules react live.
 func (e *Engine) SetHover(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) error {
@@ -1515,29 +1496,6 @@ func (e *Engine) DispatchPaste(tabID fyrebridge.TabID, text string) error {
 		return err
 	}
 	return nil
-}
-
-// maybeEmitBinding checks whether node declares a two-way binding for attrName
-// via `$<attr>` (programmatic op), `bind:<attr>` / `data-bind-<attr>` (XML-safe),
-// or a `$`-prefixed binding expression, and invokes BindAttribute automatically.
-func (e *Engine) maybeEmitBinding(tabID fyrebridge.TabID, node *fyrebridge.SubtreeNode, attrName, newValue, eventName string) {
-	if node == nil || node.ID == 0 {
-		return
-	}
-	hasBinding := false
-	if _, ok := node.Attr("$" + attrName); ok {
-		hasBinding = true
-	} else if _, ok := node.Attr("bind:" + attrName); ok {
-		hasBinding = true
-	} else if _, ok := node.Attr("data-bind-" + attrName); ok {
-		hasBinding = true
-	} else if v, ok := node.Attr(attrName); ok && strings.HasPrefix(strings.TrimSpace(v), "$") {
-		hasBinding = true
-	}
-	if hasBinding {
-		val := newValue
-		_ = e.BindAttribute(tabID, node.ID, attrName, &val, eventName, "")
-	}
 }
 
 // RespondDialog resolves the active dialog on tabID and notifies the Host.
@@ -1833,10 +1791,12 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		} else if v, ok := node.Attr("checked"); ok {
 			nextVal = !isTruthyAttr(v)
 		}
-		e.maybeEmitBinding(tabID, node, "checked", strconv.FormatBool(nextVal), "change")
+		st := fyrebridge.BoolControlState(nextVal)
+		rev := s.Store.RecordLocalEdit(nodeID, st)
 		if err := e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-			NodeID: nodeID,
-			State:  fyrebridge.BoolControlState(nextVal),
+			NodeID:       nodeID,
+			State:        st,
+			EditRevision: rev,
 		}); err != nil {
 			return err
 		}
@@ -1850,17 +1810,21 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		parentID := s.Store.ParentID(nodeID)
 		if parentID != 0 {
 			if parent := s.Store.Node(parentID); parent != nil && parent.Tag == "RadioGroup" {
-				e.maybeEmitBinding(tabID, parent, "value", val, "change")
+				st := fyrebridge.SelectionControlState(val)
+				rev := s.Store.RecordLocalEdit(parentID, st)
 				_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-					NodeID: parentID,
-					State:  fyrebridge.SelectionControlState(val),
+					NodeID:       parentID,
+					State:        st,
+					EditRevision: rev,
 				})
 			}
 		} else if node.Tag == "Radio" {
-			e.maybeEmitBinding(tabID, node, "checked", "true", "change")
+			st := fyrebridge.BoolControlState(true)
+			rev := s.Store.RecordLocalEdit(nodeID, st)
 			_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-				NodeID: nodeID,
-				State:  fyrebridge.BoolControlState(true),
+				NodeID:       nodeID,
+				State:        st,
+				EditRevision: rev,
 			})
 		}
 		return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: nodeID})
@@ -1879,9 +1843,12 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 		parentID := s.Store.ParentID(nodeID)
 		if parentID != 0 {
 			if parent := s.Store.Node(parentID); parent != nil && parent.Tag == "Tabs" {
+				st := fyrebridge.SelectionControlState(val)
+				rev := s.Store.RecordLocalEdit(parentID, st)
 				_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-					NodeID: parentID,
-					State:  fyrebridge.SelectionControlState(val),
+					NodeID:       parentID,
+					State:        st,
+					EditRevision: rev,
 				})
 			}
 		}
@@ -1904,9 +1871,12 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 						break
 					}
 				}
+				st := fyrebridge.SelectionControlState(val)
+				rev := s.Store.RecordLocalEdit(parentID, st)
 				_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-					NodeID: parentID,
-					State:  fyrebridge.SelectionControlState(val),
+					NodeID:       parentID,
+					State:        st,
+					EditRevision: rev,
 				})
 			}
 		}
@@ -1924,9 +1894,12 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 			if val == "" {
 				val = strings.TrimSpace(item.TextContent())
 			}
+			st := fyrebridge.SelectionControlState(val)
+			rev := s.Store.RecordLocalEdit(nodeID, st)
 			_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-				NodeID: nodeID,
-				State:  fyrebridge.SelectionControlState(val),
+				NodeID:       nodeID,
+				State:        st,
+				EditRevision: rev,
 			})
 			return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: item.ID})
 		}
@@ -1937,8 +1910,22 @@ func (e *Engine) ActivateNode(tabID fyrebridge.TabID, nodeID fyrebridge.NodeID) 
 
 	case "Link":
 		if href, ok := node.Attr("href"); ok && strings.TrimSpace(href) != "" {
+			cleanHref, safe := SanitizeURL(href, s.CurrentURL(), URLContextLink)
+			if !safe {
+				e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
+					Severity: fyrebridge.DiagnosticWarning,
+					Code:     fyrebridge.DiagAttrSanitized,
+					Message:  fmt.Sprintf("<Link> href=%q rejected by URL security policy", href),
+					NodeID:   nodeID,
+				})
+				return fmt.Errorf("%s: unsafe link href rejected", fyrebridge.DiagAttrSanitized)
+			}
 			_ = e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: nodeID})
-			return e.Navigate(tabID, strings.TrimSpace(href))
+			low := strings.ToLower(cleanHref)
+			if strings.HasPrefix(low, "mailto:") || strings.HasPrefix(low, "tel:") {
+				return nil
+			}
+			return e.Navigate(tabID, cleanHref)
 		}
 		return e.DispatchInput(tabID, fyrebridge.ActivateEvent{NodeID: nodeID})
 
@@ -2006,7 +1993,8 @@ func lineIndexForCursor(lines []textLineSpan, pos int) (lineIdx, col int) {
 
 // EditFocusedText applies cursor movement (`left`, `right`, `up`, `down`, `home`, `end`)
 // or text edits (`insert`, `newline`, `backspace`, `delete`, `clear`) to a focused text
-// input control at its live rune cursor index, honoring `$value` two-way bindings.
+// input control at its live rune cursor index, dispatching unidirectional EditControlEvent
+// with monotonic EditRevision and UTF-16 selection offsets.
 func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text string) (bool, error) {
 	s := e.Session(tabID)
 	if s == nil {
@@ -2130,10 +2118,15 @@ func (e *Engine) EditFocusedText(tabID fyrebridge.TabID, action string, text str
 	if next == cur {
 		return true, nil
 	}
-	e.maybeEmitBinding(tabID, n, "value", next, "input")
+	u16Pos := RuneIndexToUTF16(next, newPos)
+	st := fyrebridge.TextControlState(next)
+	st.SelectionStart = &u16Pos
+	st.SelectionEnd = &u16Pos
+	rev := s.Store.RecordLocalEdit(nodeID, st)
 	err := e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-		NodeID: nodeID,
-		State:  fyrebridge.TextControlState(next),
+		NodeID:       nodeID,
+		State:        st,
+		EditRevision: rev,
 	})
 	return true, err
 }
@@ -2159,10 +2152,15 @@ func (e *Engine) cycleSelectOption(tabID fyrebridge.TabID, node *fyrebridge.Subt
 	}
 	nextIdx := (curIdx + delta + len(opts)) % len(opts)
 	nextVal := attrOr(opts[nextIdx], "value", strings.TrimSpace(opts[nextIdx].TextContent()))
-	e.maybeEmitBinding(tabID, node, "value", nextVal, "change")
+	st := fyrebridge.SelectionControlState(nextVal)
+	var rev uint64
+	if s := e.Session(tabID); s != nil {
+		rev = s.Store.RecordLocalEdit(node.ID, st)
+	}
 	if err := e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-		NodeID: node.ID,
-		State:  fyrebridge.SelectionControlState(nextVal),
+		NodeID:       node.ID,
+		State:        st,
+		EditRevision: rev,
 	}); err != nil {
 		return err
 	}
@@ -2234,11 +2232,13 @@ func (e *Engine) AdjustFocusedRange(tabID fyrebridge.TabID, steps int) error {
 	}
 	// Clean floating-point drift for crisp display.
 	next = math.Round(next*1000) / 1000
-	e.maybeEmitBinding(tabID, n, "value", strconv.FormatFloat(next, 'f', -1, 64), "input")
+	st := fyrebridge.NumberControlState(next, minPtr, maxPtr, stepPtr)
+	rev := s.Store.RecordLocalEdit(nodeID, st)
 
 	return e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-		NodeID: nodeID,
-		State:  fyrebridge.NumberControlState(next, minPtr, maxPtr, stepPtr),
+		NodeID:       nodeID,
+		State:        st,
+		EditRevision: rev,
 	})
 }
 
@@ -2274,9 +2274,12 @@ func (e *Engine) MoveFocusedSelection(tabID fyrebridge.TabID, delta int) bool {
 		if val == "" {
 			val = strings.TrimSpace(items[next].TextContent())
 		}
+		st := fyrebridge.SelectionControlState(val)
+		rev := s.Store.RecordLocalEdit(nodeID, st)
 		_ = e.DispatchInput(tabID, fyrebridge.EditControlEvent{
-			NodeID: nodeID,
-			State:  fyrebridge.SelectionControlState(val),
+			NodeID:       nodeID,
+			State:        st,
+			EditRevision: rev,
 		})
 		return true
 
@@ -2315,41 +2318,138 @@ func (e *Engine) handleCommit(commit fyrebridge.RenderCommit) {
 		}
 	}
 
-	// Commit sequence-gap / wrap validation (`FYRE-BRIDGE-001` -> RequestResync).
-	needResync := false
-	var prevSeq uint64
-	s.mu.Lock()
-	if hasReplaceRoot {
-		s.showingFrozen = false
-		s.frozenRoot = nil
-		if commit.Revision > 0 {
-			s.lastCommitSeq = commit.Revision
-		}
-	} else if commit.Revision > 0 {
-		if s.lastCommitSeq > 0 && commit.Revision != s.lastCommitSeq+1 {
-			prevSeq = s.lastCommitSeq
-			needResync = true
+	res := s.Store.ApplyCommit(commit)
+	switch res.Status {
+	case CommitApplied:
+		s.mu.Lock()
+		if hasReplaceRoot {
+			s.showingFrozen = false
+			s.frozenRoot = nil
 		}
 		s.lastCommitSeq = commit.Revision
+		s.mu.Unlock()
+
+		for _, d := range commit.Diagnostics {
+			if e.diagnostics != nil {
+				e.diagnostics.Emit(d)
+			}
+		}
+
+	case CommitIgnoredDuplicate:
+		return
+
+	case CommitRejected:
+		if res.Diagnostic != nil && e.diagnostics != nil {
+			e.diagnostics.Emit(*res.Diagnostic)
+		}
+		if res.RequestResync {
+			s.Store.MarkAwaitingResync()
+			_ = e.RequestResync(commit.TabID)
+		}
 	}
-	s.mu.Unlock()
+}
 
-	s.Store.ApplyCommit(commit)
+const maxFontFacePayloadBytes = 16 * 1024 * 1024
 
-	for _, d := range commit.Diagnostics {
-		if e.diagnostics != nil {
-			e.diagnostics.Emit(d)
+func (e *Engine) handleFontFace(ff fyrebridge.FontFacePayload) {
+	var tabID fyrebridge.TabID
+	var baseURL string
+	if ff.NodeID != 0 {
+		e.mu.RLock()
+		for id, s := range e.tabs {
+			if s != nil && s.Store.Node(ff.NodeID) != nil {
+				tabID = id
+				baseURL = s.CurrentURL()
+				break
+			}
+		}
+		e.mu.RUnlock()
+	}
+	if tabID == 0 {
+		if s := e.ActiveSession(); s != nil {
+			tabID = s.ID
+			baseURL = s.CurrentURL()
 		}
 	}
 
-	if needResync {
-		diag := fyrebridge.Diagnostic{
-			Severity: fyrebridge.DiagnosticWarning,
-			Code:     fyrebridge.DiagBridgeSeqGap,
-			Message:  fmt.Sprintf("commit sequence discontinuity on tab %d: expected %d, got %d; requesting resync", commit.TabID, prevSeq+1, commit.Revision),
+	reject := func(code, reason string) {
+		e.RecordDiagnostic(tabID, fyrebridge.Diagnostic{
+			Severity: fyrebridge.DiagnosticError,
+			Code:     code,
+			Message:  fmt.Sprintf("@font-face %q rejected: %s", ff.Family, reason),
+			NodeID:   ff.NodeID,
+		})
+		if ff.NodeID != 0 {
+			detail, _ := json.Marshal(map[string]any{
+				"family": ff.Family,
+				"code":   code,
+				"error":  reason,
+			})
+			_ = e.DispatchInput(tabID, fyrebridge.CustomEvent{
+				NodeID: ff.NodeID,
+				Name:   "error",
+				Detail: string(detail),
+			})
 		}
-		e.RecordDiagnostic(commit.TabID, diag)
-		_ = e.RequestResync(commit.TabID)
+	}
+
+	if strings.TrimSpace(ff.Family) == "" {
+		reject(fyrebridge.DiagFontFormat, "missing font family")
+		return
+	}
+	if len(ff.FontBytes) > maxFontFacePayloadBytes {
+		reject(fyrebridge.DiagFontFormat, "font payload exceeds 16 MiB safety cap")
+		return
+	}
+	hasSrc := ff.SrcURL != nil && strings.TrimSpace(*ff.SrcURL) != ""
+	if !hasSrc && len(ff.FontBytes) == 0 {
+		reject(fyrebridge.DiagFontLoad, "font face has neither src_url nor inline font_bytes")
+		return
+	}
+	if hasSrc {
+		cleanURL, ok := SanitizeURL(*ff.SrcURL, baseURL, URLContextFont)
+		if !ok {
+			reject(fyrebridge.DiagFontLoad, "src_url rejected by font URL security policy")
+			return
+		}
+		if !strings.HasPrefix(strings.ToLower(cleanURL), "data:") {
+			if _, ok := FontExtensionFromURL(cleanURL); !ok {
+				reject(fyrebridge.DiagFontFormat, "src_url extension not in font allowlist (ttf, otf, woff2, ttc)")
+				return
+			}
+		}
+	}
+
+	cp := ff
+	if len(ff.FontBytes) > 0 {
+		cp.FontBytes = append([]byte(nil), ff.FontBytes...)
+	}
+	e.mu.Lock()
+	if e.loadedFonts == nil {
+		e.loadedFonts = make(map[string]fyrebridge.FontFacePayload)
+	}
+	if len(e.loadedFonts) >= 64 {
+		// Evict one entry when full to keep memory bounded.
+		for k := range e.loadedFonts {
+			delete(e.loadedFonts, k)
+			break
+		}
+	}
+	e.loadedFonts[ff.Family] = cp
+	e.mu.Unlock()
+
+	if ff.NodeID != 0 {
+		detail, _ := json.Marshal(map[string]any{
+			"family": ff.Family,
+			"weight": ff.Weight,
+			"style":  ff.Style,
+			"bytes":  len(ff.FontBytes),
+		})
+		_ = e.DispatchInput(tabID, fyrebridge.CustomEvent{
+			NodeID: ff.NodeID,
+			Name:   "load",
+			Detail: string(detail),
+		})
 	}
 }
 
